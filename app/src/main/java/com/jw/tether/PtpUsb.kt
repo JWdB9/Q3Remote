@@ -52,7 +52,8 @@ class PtpUsb private constructor(
 
     private var transactionId = 0
     private var sessionOpen = false
-    private val chunk = if (Build.VERSION.SDK_INT >= 28) 512 * 1024 else 16 * 1024
+    // 16 KB reads: some phone USB controllers (e.g. MediaTek, moto g86) drop the device on larger bulk-in reads
+    private val chunk = 16 * 1024
     private val readBuf = ByteArray(chunk)
     private val writeBuf = ByteArray(16 * 1024)
 

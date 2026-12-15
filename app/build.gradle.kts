@@ -11,8 +11,8 @@ android {
         applicationId = "com.jw.tether"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.4"
+        versionCode = 5
+        versionName = "0.5"
     }
 
     // Fixed key kept in the repo, so every GitHub build has the same signature and a new
