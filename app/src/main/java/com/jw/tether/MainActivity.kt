@@ -71,6 +71,7 @@ class MainActivity : Activity() {
     private val boxes = HashMap<Kind, TextView>()
     private val valueViews = HashMap<Kind, TextView>()
     private var pickerKind: Kind? = null
+    private val hideStatus = Runnable { if (::status.isInitialized) status.visibility = View.GONE }
 
     /** Controls in the Leica display order: F, S, ISO, EV. */
     private fun ordered(): List<Control> {
@@ -259,6 +260,7 @@ class MainActivity : Activity() {
                 ptp.log = { log(it) }
                 val cam = Camera(ptp)
                 try { cam.connect { setStatus(it) } } catch (e: Throwable) { ptp.close(); throw e }
+                try { log(cam.dumpProps()) } catch (e: Exception) { log("dumpProps failed: ${e.message}") }
                 val found = try { cam.findControls() } catch (_: Exception) { emptyList() }
                 val hasLive = try { cam.startLiveView() } catch (_: Exception) { false }
                 camera = cam
@@ -387,7 +389,16 @@ class MainActivity : Activity() {
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
-    private fun setStatus(s: String) { ui.post { status.text = s } }
+    /** Show a message centered over the live view; transient messages fade after a few seconds. */
+    private fun setStatus(s: String) {
+        ui.post {
+            ui.removeCallbacks(hideStatus)
+            if (s.isEmpty()) { status.visibility = View.GONE; return@post }
+            status.text = s
+            status.visibility = View.VISIBLE
+            ui.postDelayed(hideStatus, 4000)
+        }
+    }
 
     private fun log(s: String) { synchronized(logText) { logText.append(s).append('\n') } }
 
@@ -413,10 +424,23 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(BG)
-            setPadding(dp(14), dp(22), dp(14), dp(10))
+            setPadding(dp(14), dp(28), dp(14), dp(12))
+        }
+        // Keep the UI clear of the phone's status bar and nav bar (edge-to-edge on Android 15+).
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val top: Int; val bottom: Int
+            if (Build.VERSION.SDK_INT >= 30) {
+                val b = insets.getInsets(android.view.WindowInsets.Type.systemBars())
+                top = b.top; bottom = b.bottom
+            } else {
+                @Suppress("DEPRECATION") top = insets.systemWindowInsetTop
+                @Suppress("DEPRECATION") bottom = insets.systemWindowInsetBottom
+            }
+            v.setPadding(dp(14), top + dp(10), dp(14), bottom + dp(10))
+            insets
         }
 
-        // top bar: Q3 logo (red, LG1050), status, connect / close
+        // top bar: "Q3 Remote" (Q3 in red LG1050), then the connect / close button
         val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         val logo = TextView(this).apply {
             text = "Q3"
@@ -424,26 +448,29 @@ class MainActivity : Activity() {
             textSize = 30f
             logoFont?.let { typeface = it }
         }
-        status = TextView(this).apply {
-            text = ""
+        val sub = TextView(this).apply {
+            text = "Remote"
             setTextColor(DIM)
-            textSize = 12f
-            setPadding(dp(12), 0, dp(8), 0)
+            textSize = 15f
+            setPadding(dp(8), 0, 0, 0)
         }
         connectBtn = TextView(this).apply {
             text = "Connect"
             setTextColor(TEXT)
-            textSize = 15f
+            textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(10), dp(6), dp(6), dp(6))
+            gravity = Gravity.CENTER
+            setPadding(dp(20), dp(10), dp(20), dp(10))
+            background = GradientDrawable().apply { cornerRadius = dp(22).toFloat(); setStroke(dp(2), RED) }
             setOnClickListener { onConnectClicked() }
         }
         top.addView(logo)
-        top.addView(status, LinearLayout.LayoutParams(0, -2, 1f))
+        top.addView(sub)
+        top.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
         top.addView(connectBtn)
         root.addView(top)
 
-        // live view
+        // live view, with the status/error message centered over it
         val frame = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
         }
@@ -454,8 +481,18 @@ class MainActivity : Activity() {
             textSize = 14f
             gravity = Gravity.CENTER
         }
+        status = TextView(this).apply {
+            text = ""
+            setTextColor(TEXT)
+            textSize = 15f
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(12), dp(18), dp(12))
+            background = GradientDrawable().apply { cornerRadius = dp(10).toFloat(); setColor(0xDD202020.toInt()) }
+            visibility = View.GONE
+        }
         frame.addView(preview, FrameLayout.LayoutParams(-1, -1))
         frame.addView(placeholder, FrameLayout.LayoutParams(-1, -1))
+        frame.addView(status, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER).apply { leftMargin = dp(24); rightMargin = dp(24) })
         root.addView(frame, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(10) })
 
         // value picker (hidden until a control box is tapped)
@@ -505,9 +542,9 @@ class MainActivity : Activity() {
         bottom.addView(menu, LinearLayout.LayoutParams(dp(46), dp(46)))
         root.addView(bottom, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
 
-        // mode tabs (PHOTO active; others are placeholders for now)
+        // mode tabs (PHOTO active; SELF TIMER is a placeholder for now)
         val tabs = LinearLayout(this).apply { gravity = Gravity.CENTER }
-        for ((label, active) in listOf("SELF TIMER" to false, "PHOTO" to true, "VIDEO" to false)) {
+        for ((label, active) in listOf("SELF TIMER" to false, "PHOTO" to true)) {
             tabs.addView(TextView(this).apply {
                 text = label
                 setTextColor(if (active) TEXT else DIM)

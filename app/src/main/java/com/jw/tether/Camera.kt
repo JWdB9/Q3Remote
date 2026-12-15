@@ -264,6 +264,24 @@ class Camera(private val ptp: PtpUsb) {
         return out
     }
 
+    /** Diagnostic: the camera's property codes and each one's type/range/current/values. */
+    fun dumpProps(): String {
+        val sb = StringBuilder("ops (${ops.size}): " + ops.sorted().joinToString(" ") { "%04X".format(it) } + "\n")
+        sb.append("props (${props.size}): " + props.sorted().joinToString(" ") { "%04X".format(it) } + "\n")
+        for (code in props.sorted()) {
+            try {
+                val d = getDesc(code)
+                sb.append("  %04X type=%d w=%b cur=%d n=%d".format(code, d.type, d.writable, d.current, d.values.size))
+                if (d.values.isNotEmpty())
+                    sb.append(" [" + d.values.take(8).joinToString(",") + if (d.values.size > 8) ",…" else "" + "]")
+                sb.append("\n")
+            } catch (e: Exception) {
+                sb.append("  %04X desc failed: %s\n".format(code, e.message))
+            }
+        }
+        return sb.toString()
+    }
+
     /** The exposure controls this camera exposes as writable, in display order. */
     fun findControls(): List<Control> {
         val candidates = listOf(
