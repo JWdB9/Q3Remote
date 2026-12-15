@@ -1,5 +1,6 @@
 package com.jw.tether
 
+import android.hardware.usb.UsbConfiguration
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
@@ -41,31 +42,87 @@ class PtpUsb private constructor(
         private const val HEADER = 12
         private const val MAX_CONTAINER = 64 * 1024 * 1024
 
-        fun open(manager: UsbManager, device: UsbDevice): PtpUsb {
-            var chosen: UsbInterface? = null
-            for (i in 0 until device.interfaceCount) {
-                val itf = device.getInterface(i)
-                if (itf.interfaceClass == UsbConstants.USB_CLASS_STILL_IMAGE) { chosen = itf; break }
+        /** Short description of the camera's USB layout, shown when connecting fails. */
+        fun describe(device: UsbDevice): String {
+            val sb = StringBuilder("USB %04X:%04X".format(device.vendorId, device.productId))
+            for (c in 0 until device.configurationCount) {
+                val cfg = device.getConfiguration(c)
+                sb.append(" | cfg${cfg.id}:")
+                for (i in 0 until cfg.interfaceCount) {
+                    val itf = cfg.getInterface(i)
+                    sb.append(" if${itf.id}/${itf.alternateSetting} cls${itf.interfaceClass}")
+                    val eps = (0 until itf.endpointCount).map { itf.getEndpoint(it) }
+                    sb.append(eps.joinToString(",", "[", "]") { "%02X".format(it.address) })
+                }
             }
-            if (chosen == null && device.interfaceCount > 0) chosen = device.getInterface(0)
-            val itf = chosen ?: throw IOException("Camera has no USB interface")
+            return sb.toString()
+        }
 
+        private class Pick(val cfg: UsbConfiguration?, val itf: UsbInterface, val inEp: UsbEndpoint, val outEp: UsbEndpoint)
+
+        private fun bulkPair(itf: UsbInterface): Pair<UsbEndpoint, UsbEndpoint>? {
             var inEp: UsbEndpoint? = null
             var outEp: UsbEndpoint? = null
             for (e in 0 until itf.endpointCount) {
                 val ep = itf.getEndpoint(e)
                 if (ep.type != UsbConstants.USB_ENDPOINT_XFER_BULK) continue
-                if (ep.direction == UsbConstants.USB_DIR_IN) inEp = ep else outEp = ep
+                if (ep.direction == UsbConstants.USB_DIR_IN) { if (inEp == null) inEp = ep }
+                else { if (outEp == null) outEp = ep }
             }
-            if (inEp == null || outEp == null) throw IOException("No bulk endpoints found")
+            return if (inEp != null && outEp != null) inEp to outEp else null
+        }
+
+        /** Find the still-image (PTP) interface, looking through every USB configuration. */
+        private fun pick(device: UsbDevice): Pick? {
+            for (c in 0 until device.configurationCount) {
+                val cfg = device.getConfiguration(c)
+                for (i in 0 until cfg.interfaceCount) {
+                    val itf = cfg.getInterface(i)
+                    if (itf.interfaceClass != UsbConstants.USB_CLASS_STILL_IMAGE) continue
+                    val p = bulkPair(itf) ?: continue
+                    return Pick(cfg, itf, p.first, p.second)
+                }
+            }
+            // Fallback: any vendor-specific interface with a bulk pair (some cameras hide PTP there)
+            for (i in 0 until device.interfaceCount) {
+                val itf = device.getInterface(i)
+                if (itf.interfaceClass != UsbConstants.USB_CLASS_VENDOR_SPEC) continue
+                val p = bulkPair(itf) ?: continue
+                return Pick(null, itf, p.first, p.second)
+            }
+            return null
+        }
+
+        fun open(manager: UsbManager, device: UsbDevice): PtpUsb {
+            val p = pick(device)
+                ?: throw IOException("Camera offers no PTP interface. Check the camera's USB mode. (${describe(device)})")
 
             val conn = manager.openDevice(device) ?: throw IOException("Could not open USB device")
-            if (!conn.claimInterface(itf, true)) {
+            if (p.cfg != null && device.configurationCount > 1) conn.setConfiguration(p.cfg)
+            if (!conn.claimInterface(p.itf, true)) {
                 conn.close()
                 throw IOException("Could not claim the camera's USB interface")
             }
-            return PtpUsb(conn, itf, inEp, outEp)
+            conn.setInterface(p.itf)
+            val ptp = PtpUsb(conn, p.itf, p.inEp, p.outEp)
+            ptp.reset()
+            return ptp
         }
+    }
+
+    /** PTP class "Device Reset" plus clearing any stalled endpoints, so a stuck camera starts clean. */
+    private fun reset() {
+        val ifNum = intf.id
+        conn.controlTransfer(0x21, 0x66, 0, ifNum, null, 0, 1000)    // PTP Device Reset Request
+        clearHalt(epOut)
+        clearHalt(epIn)
+        // Drain anything left over from an earlier session
+        while (conn.bulkTransfer(epIn, readBuf, readBuf.size, 100) > 0) { /* discard */ }
+    }
+
+    private fun clearHalt(ep: UsbEndpoint) {
+        // CLEAR_FEATURE(ENDPOINT_HALT) to the endpoint
+        conn.controlTransfer(0x02, 0x01, 0, ep.address, null, 0, 1000)
     }
 
     fun close() {

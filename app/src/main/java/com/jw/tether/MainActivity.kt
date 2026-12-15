@@ -175,7 +175,8 @@ class MainActivity : Activity() {
                     if (hasLive) startLiveLoop()
                 }
             } catch (e: Exception) {
-                ui.post { setStatus("Could not connect: ${e.message}") }
+                val usbInfo = try { PtpUsb.describe(device) } catch (_: Exception) { "" }
+                ui.post { setStatus("Could not connect: ${e.message}\n$usbInfo") }
             }
         }
     }
@@ -280,6 +281,7 @@ class MainActivity : Activity() {
         val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         status = TextView(this).apply {
             text = "Not connected"
+            setTextIsSelectable(true)
             setTextColor(DIM)
             textSize = 13f
         }
