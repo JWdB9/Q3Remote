@@ -380,7 +380,7 @@ class MainActivity : Activity() {
             val ok = try { cam.set(c, value) } catch (e: Exception) { log("set ${boxLabel(c.kind)} FAILED: ${e.message}"); false }
             ui.post {
                 updateValues()
-                if (!ok) setStatus("${boxLabel(c.kind)} is set on the camera — turn its dial/ring to A to change it here")
+                if (!ok) setStatus("Camera didn't accept that ${boxLabel(c.kind)} value")
             }
         }
     }
@@ -632,7 +632,13 @@ class MainActivity : Activity() {
             setStatus("${boxLabel(c.kind)} is set on the camera — turn its dial/ring to A to change it here")
             return
         }
-        val values = c.desc.values
+        // The Q3 only accepts full-stop ISO over USB (it rejects 1/3-stop values like 125/160),
+        // so offer just the full stops to avoid a pick the camera refuses.
+        var values = c.desc.values
+        if (c.kind == Kind.ISO) {
+            val full = setOf(50L, 100L, 200L, 400L, 800L, 1600L, 3200L, 6400L, 12500L, 25000L, 50000L, 100000L)
+            values.filter { it in full }.takeIf { it.size >= 2 }?.let { values = it }
+        }
         if (values.size < 2) { setStatus("${boxLabel(c.kind)} has no adjustable values"); return }
         pickerKind = c.kind
         for ((k, b) in boxes) b.background = boxBackground(k == c.kind)

@@ -123,6 +123,16 @@ class Control(val kind: Kind, val code: Int, @Volatile var desc: PropDesc) {
             5.6, 6.3, 7.1, 8.0, 9.0, 10.0, 11.0, 13.0, 14.0, 16.0,
         )
 
+        /** Standard shutter speeds in seconds (1/3 stops), so the display reads 1/250 not 1/256. */
+        val SHUTTER_S = doubleArrayOf(
+            1.0 / 16000, 1.0 / 12500, 1.0 / 10000, 1.0 / 8000, 1.0 / 6400, 1.0 / 5000, 1.0 / 4000,
+            1.0 / 3200, 1.0 / 2500, 1.0 / 2000, 1.0 / 1600, 1.0 / 1250, 1.0 / 1000, 1.0 / 800,
+            1.0 / 640, 1.0 / 500, 1.0 / 400, 1.0 / 320, 1.0 / 250, 1.0 / 200, 1.0 / 160, 1.0 / 125,
+            1.0 / 100, 1.0 / 80, 1.0 / 60, 1.0 / 50, 1.0 / 40, 1.0 / 30, 1.0 / 25, 1.0 / 20, 1.0 / 15,
+            1.0 / 13, 1.0 / 10, 1.0 / 8, 1.0 / 6, 1.0 / 5, 1.0 / 4, 0.3, 0.5, 0.7, 1.0, 1.5, 2.0,
+            3.0, 4.0, 6.0, 8.0, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0,
+        )
+
         fun format(kind: Kind, code: Int, v: Long): String = when (kind) {
             Kind.ISO -> if (v == 0L || v == 0xFFFFL || v == 0xFFFFFFL || v == 0xFFFFFFFFL) "Auto" else "$v"
             Kind.APERTURE -> {
@@ -138,7 +148,10 @@ class Control(val kind: Kind, val code: Int, @Volatile var desc: PropDesc) {
                 code == Ptp.DPC_EXPOSURE_TIME && v == 0xFFFFFFFFL -> "Bulb"
                 code == Ptp.DPC_EXPOSURE_TIME && v == 0L -> "Auto"
                 code == Ptp.DPC_EXPOSURE_TIME -> seconds(v / 10000.0)
-                else -> seconds(2.0.pow(-v / 256.0))
+                else -> {
+                    val t = 2.0.pow(-v / 256.0)
+                    seconds(SHUTTER_S.minByOrNull { abs(it - t) } ?: t)
+                }
             }
         }
 
@@ -282,7 +295,7 @@ class Camera(private val ptp: PtpUsb) {
     /** APEX 1/3-stop ladders: aperture from the lens f-stops, shutter ~64 s … 1/16000 s. */
     private fun apexLadder(code: Int): List<Long> = when (code) {
         Ptp.DPC_LEICA_APERTURE -> Control.F_STOPS.map { (512.0 * log2(it)).roundToLong() }
-        Ptp.DPC_LEICA_SHUTTER -> (-18..42).map { (it * 256.0 / 3.0).roundToLong() }
+        Ptp.DPC_LEICA_SHUTTER -> Control.SHUTTER_S.map { (-256.0 * log2(it)).roundToLong() }.sorted()
         else -> emptyList()
     }
 
@@ -350,7 +363,9 @@ class Camera(private val ptp: PtpUsb) {
         val r = ptp.transact(Ptp.OC_SET_DEVICE_PROP_VALUE, intArrayOf(c.code), encode(c.desc.type, value))
         refresh(c)
         ptp.log("set %04X=%d resp=0x%04X cur %d->%d".format(c.code, value, r.code, before, c.desc.current))
-        return r.ok && c.desc.current == value
+        // The camera snaps to its own grid (e.g. aperture 1771 -> 1792), so a changed value is a
+        // success even when the read-back isn't exactly what we asked; only a refusal is a failure.
+        return r.ok
     }
 
     /** Move a setting one step. Returns false if the camera refused (e.g. the dial is not on A). */
