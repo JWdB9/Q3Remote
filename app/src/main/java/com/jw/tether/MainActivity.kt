@@ -607,7 +607,11 @@ class MainActivity : Activity() {
     private fun updateValues() {
         for (c in controls) {
             val box = boxes[c.kind] ?: continue
-            val auto = c.desc.writable
+            // Aperture/shutter are "auto" when the ring/dial is on A; ISO/EV when writable.
+            val auto = when (c.kind) {
+                Kind.APERTURE, Kind.SHUTTER -> c.desc.auto
+                else -> c.desc.writable
+            }
             box.text = if (auto) "A ${boxValue(c)}" else boxValue(c)
             box.setTextColor(if (auto) RED else TEXT)
         }
@@ -633,9 +637,10 @@ class MainActivity : Activity() {
         pickerKind = c.kind
         for ((k, b) in boxes) b.background = boxBackground(k == c.kind)
         pickerRow.removeAllViews()
+        val nearest = values.minByOrNull { Math.abs(it - c.desc.current) }
         var currentView: View? = null
         for (v in values) {
-            val isCur = v == c.desc.current
+            val isCur = v == nearest
             val tv = TextView(this).apply {
                 text = fmtValue(c, v)
                 setTextColor(if (isCur) RED else TEXT)

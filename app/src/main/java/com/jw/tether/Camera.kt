@@ -6,6 +6,7 @@ import android.os.SystemClock
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
+import kotlin.math.log2
 import kotlin.math.pow
 import kotlin.math.roundToLong
 
@@ -17,6 +18,7 @@ object Ptp {
     const val OC_CLOSE_SESSION = 0x1003
     const val OC_INITIATE_CAPTURE = 0x100E
     const val OC_GET_DEVICE_PROP_DESC = 0x1014
+    const val OC_GET_DEVICE_PROP_VALUE = 0x1015
     const val OC_SET_DEVICE_PROP_VALUE = 0x1016
     const val OC_GET_STREAM_INFO = 0x1024
     const val OC_GET_STREAM = 0x1025
@@ -38,9 +40,15 @@ object Ptp {
     const val DPC_EXPOSURE_BIAS = 0x5010
     const val DPC_ENABLED_STREAMS = 0x5021
 
-    // Leica properties (observed on the Q3 family)
+    // Leica properties (observed on the Q3 over USB)
     const val DPC_LEICA_ISO = 0xD0EC
-    const val DPC_LEICA_SHUTTER = 0xD03C   // 1/256 stop units: t = 2^(-v/256) s
+    const val DPC_LEICA_SHUTTER = 0xD03C         // APEX Tv ×256: t = 2^(-v/256) s
+    const val DPC_LEICA_APERTURE = 0xD03B        // APEX Av ×256: f = 2^(v/512)
+    const val DPC_LEICA_SHUTTER_METER = 0xD60E   // read-only metered shutter (when dial on A)
+    const val DPC_LEICA_APERTURE_METER = 0xD60C  // read-only metered aperture (when ring on A)
+
+    /** When the ring/dial is on A, the camera reports this sentinel instead of a real APEX value. */
+    fun isApexAuto(v: Long) = v <= -32768L || v >= 0x40000000L
 
     // Data types
     const val T_INT8 = 1; const val T_UINT8 = 2; const val T_INT16 = 3; const val T_UINT16 = 4
@@ -93,7 +101,15 @@ private fun encode(type: Int, v: Long): ByteArray {
     return bb.array()
 }
 
-class PropDesc(val code: Int, val type: Int, val writable: Boolean, val current: Long, val values: List<Long>)
+class PropDesc(
+    val code: Int,
+    val type: Int,
+    val writable: Boolean,
+    val current: Long,
+    val values: List<Long>,
+    /** The camera is auto-deciding this (ring/dial on A): show a red "A". */
+    val auto: Boolean = false,
+)
 
 enum class Kind(val label: String) { SHUTTER("Shutter"), APERTURE("Aperture"), ISO("ISO"), EV("EV") }
 
@@ -101,9 +117,19 @@ class Control(val kind: Kind, val code: Int, @Volatile var desc: PropDesc) {
     val text: String get() = format(kind, code, desc.current)
 
     companion object {
+        /** Standard f-stops of the Q3 lens (1/3 stops), for display snapping and the picker. */
+        val F_STOPS = doubleArrayOf(
+            1.7, 1.8, 2.0, 2.2, 2.5, 2.8, 3.2, 3.5, 4.0, 4.5, 5.0,
+            5.6, 6.3, 7.1, 8.0, 9.0, 10.0, 11.0, 13.0, 14.0, 16.0,
+        )
+
         fun format(kind: Kind, code: Int, v: Long): String = when (kind) {
             Kind.ISO -> if (v == 0L || v == 0xFFFFL || v == 0xFFFFFFL || v == 0xFFFFFFFFL) "Auto" else "$v"
-            Kind.APERTURE -> "f/" + trim("%.1f".format(v / 100.0))
+            Kind.APERTURE -> {
+                val f = if (code == Ptp.DPC_LEICA_APERTURE) 2.0.pow(v / 512.0) else v / 100.0
+                val snapped = F_STOPS.minByOrNull { abs(it - f) } ?: f
+                "f/" + trim("%.1f".format(snapped))
+            }
             Kind.EV -> {
                 val ev = v / 1000.0
                 if (abs(ev) < 0.05) "±0" else "%+.1f".format(ev)
@@ -226,34 +252,47 @@ class Camera(private val ptp: PtpUsb) {
         val type = r.u16()
         val writable = r.u8() == 1
         r.value(type)                     // factory default
-        val current = r.value(type)
+        var current = r.value(type)
         val values = when (r.u8()) {
             1 -> {                        // range
                 val min = r.value(type); val max = r.value(type); val step = r.value(type)
-                // The Leica shutter is a 1/256-stop scale; build a 1/3-stop ladder when the
-                // camera's own step is finer than that. Any other property uses its own step.
-                val ladder = code == Ptp.DPC_LEICA_SHUTTER && step in 1 until 64
-                rangeValues(min, max, step, ladder)
+                rangeValues(min, max, step)
             }
             2 -> List(minOf(r.u16(), MAX_VALUES)) { r.value(type) }   // enumeration
             else -> emptyList()
         }
+
+        // Leica aperture/shutter: APEX scale. Use a clean 1/3-stop ladder instead of the camera's
+        // raw range (its minimum is a sentinel). When the ring/dial is on A the current is also a
+        // sentinel, with the live value in a read-only twin property.
+        if (code == Ptp.DPC_LEICA_APERTURE || code == Ptp.DPC_LEICA_SHUTTER) {
+            var auto = false
+            if (Ptp.isApexAuto(current)) {
+                auto = true
+                val meter = if (code == Ptp.DPC_LEICA_APERTURE) Ptp.DPC_LEICA_APERTURE_METER
+                            else Ptp.DPC_LEICA_SHUTTER_METER
+                current = try { readValue(meter) } catch (_: Exception) { current }
+            }
+            return PropDesc(pc, type, writable, current, apexLadder(code), auto)
+        }
         return PropDesc(pc, type, writable, current, values)
     }
 
-    private fun rangeValues(min: Long, max: Long, step: Long, ladder: Boolean): List<Long> {
+    /** APEX 1/3-stop ladders: aperture from the lens f-stops, shutter ~64 s … 1/16000 s. */
+    private fun apexLadder(code: Int): List<Long> = when (code) {
+        Ptp.DPC_LEICA_APERTURE -> Control.F_STOPS.map { (512.0 * log2(it)).roundToLong() }
+        Ptp.DPC_LEICA_SHUTTER -> (-18..42).map { (it * 256.0 / 3.0).roundToLong() }
+        else -> emptyList()
+    }
+
+    /** Read a property's current value (GetDevicePropValue), used for the read-only meter twins. */
+    private fun readValue(code: Int): Long {
+        val d = ptp.call(Ptp.OC_GET_DEVICE_PROP_VALUE, intArrayOf(code)).data ?: return 0
+        return ByteBuffer.wrap(d).order(ByteOrder.LITTLE_ENDIAN).int.toLong()
+    }
+
+    private fun rangeValues(min: Long, max: Long, step: Long): List<Long> {
         if (max <= min) return listOf(min)
-        if (ladder) {                     // 1/3-stop ladder in 1/256-stop units
-            val out = ArrayList<Long>()
-            var k = Math.floorDiv(min * 3, 256L)
-            while (out.size < MAX_VALUES) {
-                val v = (k * 256.0 / 3.0).roundToLong()
-                if (v > max) break
-                if (v >= min) out.add(v)
-                k++
-            }
-            return out
-        }
         // Linear range, capped so an outsized or mis-parsed range can never blow up memory.
         val s = if (step <= 0) 1L else step
         val count = (max - min) / s + 1
@@ -285,8 +324,8 @@ class Camera(private val ptp: PtpUsb) {
     /** The exposure controls this camera exposes as writable, in display order. */
     fun findControls(): List<Control> {
         val candidates = listOf(
-            Kind.SHUTTER to listOf(Ptp.DPC_EXPOSURE_TIME, Ptp.DPC_LEICA_SHUTTER),
-            Kind.APERTURE to listOf(Ptp.DPC_FNUMBER),
+            Kind.SHUTTER to listOf(Ptp.DPC_LEICA_SHUTTER, Ptp.DPC_EXPOSURE_TIME),
+            Kind.APERTURE to listOf(Ptp.DPC_LEICA_APERTURE, Ptp.DPC_FNUMBER),
             Kind.ISO to listOf(Ptp.DPC_LEICA_ISO, Ptp.DPC_EXPOSURE_INDEX),
             Kind.EV to listOf(Ptp.DPC_EXPOSURE_BIAS),
         )
