@@ -213,8 +213,9 @@ class Camera(private val ptp: PtpUsb) {
             val until = SystemClock.elapsedRealtime() + 5000
             while (true) {
                 val le = ptp.transact(Ptp.OC_LEICA_LE_OPEN_SESSION, intArrayOf(0))
-                if (le.ok) { readDeviceInfo(); break }
+                if (le.ok) { ptp.log("Leica LE session: open (0x%04X)".format(le.code)); readDeviceInfo(); break }
                 if (le.code != Ptp.RC_DEVICE_BUSY || SystemClock.elapsedRealtime() > until) {
+                    ptp.log("Leica LE session: refused (0x%04X)".format(le.code))
                     progress("Leica session refused (0x%04X), continuing without it".format(le.code))
                     break
                 }
@@ -345,9 +346,11 @@ class Camera(private val ptp: PtpUsb) {
 
     /** Set a control to a specific value. Returns false if the camera refused it. */
     fun set(c: Control, value: Long): Boolean {
+        val before = c.desc.current
         val r = ptp.transact(Ptp.OC_SET_DEVICE_PROP_VALUE, intArrayOf(c.code), encode(c.desc.type, value))
         refresh(c)
-        return r.ok
+        ptp.log("set %04X=%d resp=0x%04X cur %d->%d".format(c.code, value, r.code, before, c.desc.current))
+        return r.ok && c.desc.current == value
     }
 
     /** Move a setting one step. Returns false if the camera refused (e.g. the dial is not on A). */
