@@ -11,14 +11,29 @@ android {
         applicationId = "com.jw.tether"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2"
+        versionCode = 3
+        versionName = "0.3"
+    }
+
+    // Fixed key kept in the repo, so every GitHub build has the same signature and a new
+    // APK installs over the old one (a fresh random debug key would force an uninstall).
+    signingConfigs {
+        create("tether") {
+            storeFile = file("tether.p12")
+            storeType = "pkcs12"
+            storePassword = "tether"
+            keyAlias = "tether"
+            keyPassword = "tether"
+        }
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("tether")
+        }
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("tether")
         }
     }
 

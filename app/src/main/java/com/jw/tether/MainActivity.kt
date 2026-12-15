@@ -2,6 +2,8 @@ package com.jw.tether
 
 import android.app.Activity
 import android.app.PendingIntent
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -25,6 +27,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
@@ -52,6 +55,8 @@ class MainActivity : Activity() {
 
     private lateinit var status: TextView
     private lateinit var connectBtn: TextView
+    private lateinit var logBtn: TextView
+    private val logText = StringBuilder()
     private lateinit var preview: ImageView
     private lateinit var placeholder: TextView
     private lateinit var controlRow: LinearLayout
@@ -158,9 +163,13 @@ class MainActivity : Activity() {
         if (camera != null) return
         val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { "?" }
         setStatus("Connecting… (Tether $version)")
+        synchronized(logText) { logText.setLength(0) }
+        log("Tether $version · ${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
+        log(try { PtpUsb.describe(device) } catch (e: Exception) { "describe failed: ${e.message}" })
         worker.execute {
             try {
                 val ptp = PtpUsb.open(usb, device)
+                ptp.log = { log(it) }
                 val cam = Camera(ptp)
                 try { cam.connect { setStatus(it) } } catch (e: Exception) { ptp.close(); throw e }
                 val found = try { cam.findControls() } catch (_: Exception) { emptyList() }
@@ -176,8 +185,15 @@ class MainActivity : Activity() {
                     if (hasLive) startLiveLoop()
                 }
             } catch (e: Exception) {
-                val usbInfo = try { PtpUsb.describe(device) } catch (_: Exception) { "" }
-                ui.post { setStatus("Could not connect: ${e.message}\n$usbInfo") }
+                log("FAILED: ${e.message}")
+                val all = synchronized(logText) { logText.toString() }
+                ui.post {
+                    setStatus("Could not connect: ${e.message}")
+                    placeholder.gravity = Gravity.TOP or Gravity.START
+                    placeholder.textSize = 10f
+                    placeholder.text = all
+                    placeholder.visibility = View.VISIBLE
+                }
             }
         }
     }
@@ -193,6 +209,8 @@ class MainActivity : Activity() {
             controls = emptyList()
             buildControls()
             preview.setImageDrawable(null)
+            placeholder.gravity = Gravity.CENTER
+            placeholder.textSize = 14f
             placeholder.text = "Connect the camera with a USB-C cable"
             placeholder.visibility = View.VISIBLE
             connectBtn.text = "Connect"
@@ -271,6 +289,15 @@ class MainActivity : Activity() {
 
     private fun setStatus(s: String) { ui.post { status.text = s } }
 
+    private fun log(s: String) { synchronized(logText) { logText.append(s).append('\n') } }
+
+    private fun copyLog() {
+        val all = synchronized(logText) { logText.toString() }
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("Tether log", all.ifEmpty { "(log is empty)" }))
+        Toast.makeText(this, "Log copied", Toast.LENGTH_SHORT).show()
+    }
+
     private fun buildUi(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -287,7 +314,9 @@ class MainActivity : Activity() {
             textSize = 13f
         }
         connectBtn = pill("Connect").apply { setOnClickListener { onConnectClicked() } }
+        logBtn = pill("Copy log").apply { setOnClickListener { copyLog() } }
         top.addView(status, LinearLayout.LayoutParams(0, -2, 1f))
+        top.addView(logBtn, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) })
         top.addView(connectBtn)
         root.addView(top)
 

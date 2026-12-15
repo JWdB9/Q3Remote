@@ -7,6 +7,7 @@ import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
+import android.hardware.usb.UsbRequest
 import android.os.Build
 import android.os.SystemClock
 import java.io.ByteArrayOutputStream
@@ -35,11 +36,20 @@ class UsbIoException(msg: String) : IOException(msg)
  * after a transfer has failed.
  */
 class PtpUsb private constructor(
-    private val conn: UsbDeviceConnection,
+    private val manager: UsbManager,
+    private val device: UsbDevice,
+    private var conn: UsbDeviceConnection,
     private val intf: UsbInterface,
     private val epIn: UsbEndpoint,
     private val epOut: UsbEndpoint,
+    private val epEvent: UsbEndpoint?,
 ) {
+    /** Diagnostic log sink (shown in the app after a failed connect). */
+    var log: (String) -> Unit = {}
+
+    /** Send commands with an async UsbRequest instead of bulkTransfer (a different kernel path). */
+    var useAsyncWrite = false
+
     private var transactionId = 0
     private var sessionOpen = false
     private val chunk = if (Build.VERSION.SDK_INT >= 28) 512 * 1024 else 16 * 1024
@@ -117,7 +127,9 @@ class PtpUsb private constructor(
                 conn.close()
                 throw IOException("Could not claim the camera's USB interface")
             }
-            return PtpUsb(conn, p.itf, p.inEp, p.outEp)
+            val ev = (0 until p.itf.endpointCount).map { p.itf.getEndpoint(it) }
+                .firstOrNull { it.type == UsbConstants.USB_ENDPOINT_XFER_INT && it.direction == UsbConstants.USB_DIR_IN }
+            return PtpUsb(manager, device, conn, p.itf, p.inEp, p.outEp, ev)
         }
     }
 
@@ -160,6 +172,63 @@ class PtpUsb private constructor(
         val n = conn.controlTransfer(0x82, 0x00, 0, ep.address, b, 2, 1000)
         return n == 2 && (b[0].toInt() and 1) == 1
     }
+
+    // ---------- diagnostics: each is one way to get a camera that ignores commands listening ----------
+
+    /** Endpoint stall bits and the PTP class device status, for the log. */
+    @Synchronized
+    fun state(): String {
+        val st = deviceStatus()
+        return "out %02X halted=%s, in %02X halted=%s, device status=%s".format(
+            epOut.address, isHalted(epOut), epIn.address, isHalted(epIn),
+            if (st == null) "n/a" else "0x%04X".format(st))
+    }
+
+    /** Read whatever the camera has waiting on the bulk-in and event endpoints. */
+    @Synchronized
+    fun drainPending() {
+        val n = conn.bulkTransfer(epIn, readBuf, readBuf.size, 500)
+        log("  bulk-in read: " + if (n > 0) "$n bytes ${hex(readBuf, n)}" else "nothing ($n)")
+        val ev = epEvent ?: return
+        val b = ByteArray(64)
+        val m = conn.bulkTransfer(ev, b, b.size, 500)
+        log("  event read: " + if (m > 0) "$m bytes ${hex(b, m)}" else "nothing ($m)")
+    }
+
+    @Synchronized
+    fun deviceReset() {
+        val rc = conn.controlTransfer(0x21, 0x66, 0, intf.id, null, 0, 1000)
+        log("  device reset: rc=$rc")
+        Thread.sleep(300)
+    }
+
+    @Synchronized
+    fun setInterface() {
+        log("  set interface: ${conn.setInterface(intf)}")
+    }
+
+    @Synchronized
+    fun clearBoth() {
+        for (ep in listOf(epOut, epIn)) {
+            val rc = conn.controlTransfer(0x02, 0x01, 0, ep.address, null, 0, 1000)
+            log("  clear halt %02X: rc=$rc".format(ep.address))
+        }
+    }
+
+    /** Close the USB connection and open it again from scratch. */
+    @Synchronized
+    fun reopen() {
+        try { conn.releaseInterface(intf) } catch (_: Exception) {}
+        try { conn.close() } catch (_: Exception) {}
+        Thread.sleep(500)
+        val c = manager.openDevice(device) ?: throw IOException("reopen: openDevice failed")
+        val claimed = c.claimInterface(intf, true)
+        conn = c
+        pending = null
+        log("  reopened, claim=$claimed")
+    }
+
+    private fun hex(b: ByteArray, n: Int) = (0 until minOf(n, 24)).joinToString(" ") { "%02X".format(b[it]) }
 
     fun close() {
         try { conn.releaseInterface(intf) } catch (_: Exception) {}
@@ -239,13 +308,32 @@ class PtpUsb private constructor(
             val n = minOf(writeBuf.size, bytes.size - off)
             val t0 = SystemClock.elapsedRealtime()
             // The offset overload of bulkTransfer needs Android 9; copy instead so 8.x works too.
-            val w = if (off == 0) conn.bulkTransfer(epOut, bytes, n, timeoutMs)
-            else {
-                System.arraycopy(bytes, off, writeBuf, 0, n)
-                conn.bulkTransfer(epOut, writeBuf, n, timeoutMs)
+            val w = when {
+                useAsyncWrite -> asyncWrite(bytes, off, n, timeoutMs)
+                off == 0 -> conn.bulkTransfer(epOut, bytes, n, timeoutMs)
+                else -> {
+                    System.arraycopy(bytes, off, writeBuf, 0, n)
+                    conn.bulkTransfer(epOut, writeBuf, n, timeoutMs)
+                }
             }
             if (w < 0) throw failure("write", op, epOut, t0, timeoutMs)
             off += w
+        }
+    }
+
+    private fun asyncWrite(bytes: ByteArray, off: Int, n: Int, timeoutMs: Int): Int {
+        val req = UsbRequest()
+        if (!req.initialize(conn, epOut)) return -1
+        try {
+            val buf = ByteBuffer.allocateDirect(n)
+            buf.put(bytes, off, n)
+            buf.flip()
+            if (!req.queue(buf)) return -1
+            val done = try { conn.requestWait(timeoutMs.toLong()) } catch (_: java.util.concurrent.TimeoutException) { null }
+            if (done == null) { req.cancel(); return -1 }
+            return n
+        } finally {
+            req.close()
         }
     }
 

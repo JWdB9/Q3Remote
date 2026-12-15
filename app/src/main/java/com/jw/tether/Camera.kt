@@ -132,30 +132,44 @@ class Camera(private val ptp: PtpUsb) {
 
     /**
      * Same order as the desktop tether app that works on the Q3: GetDeviceInfo outside a
-     * session, OpenSession, then the Leica session. The first exchange is retried for a
-     * while, because a camera that is still starting up (or showing a USB prompt on its
-     * screen) does not take commands yet. [progress] gets short status lines.
+     * session, OpenSession, then the Leica session. If the camera does not take the first
+     * command, a series of different USB fixes is tried, each logged through ptp.log, so
+     * the log shows which (if any) gets the camera listening. [progress] gets status lines.
      */
     fun connect(progress: (String) -> Unit = {}) {
-        val deadline = SystemClock.elapsedRealtime() + 20_000
-        var attempt = 1
-        while (true) {
+        val tries: List<Pair<String, () -> Unit>> = listOf(
+            "plain" to {},
+            "read pending data first" to { ptp.drainPending() },
+            "PTP device reset" to { ptp.deviceReset() },
+            "set interface" to { ptp.setInterface() },
+            "clear both endpoints" to { ptp.clearBoth() },
+            "reopen USB connection" to { ptp.reopen() },
+            "async write" to { ptp.useAsyncWrite = true },
+            "async write after device reset" to { ptp.deviceReset() },
+            "wait 5 s" to { Thread.sleep(5000) },
+        )
+        var ok = false
+        var last = ""
+        for ((i, t) in tries.withIndex()) {
+            val (name, prep) = t
+            progress("Connecting: try ${i + 1}/${tries.size} ($name)…")
+            ptp.log("try ${i + 1}: $name")
+            try { prep() } catch (e: Exception) { ptp.log("  step failed: ${e.message}") }
+            try { ptp.log("  " + ptp.state()) } catch (_: Exception) {}
             try {
                 readDeviceInfo(timeoutMs = 3000)
-                break
+                ptp.log("  GetDeviceInfo OK: $model")
+                ok = true
             } catch (e: PtpException) {
-                break                              // it answered: go on, like the desktop app
-            } catch (e: UsbIoException) {
-                if (SystemClock.elapsedRealtime() > deadline) throw UsbIoException(
-                    "${e.message}. The camera does not take commands: check its screen for a USB " +
-                        "prompt, close Leica FOTOS, or replug the cable."
-                )
-                attempt++
-                val note = try { ptp.recover() } catch (_: Exception) { "" }
-                progress("Waiting for the camera (try $attempt)… ${e.message}" + if (note.isNotEmpty()) " [$note]" else "")
-                Thread.sleep(700)
+                ptp.log("  camera answered: ${e.message}")
+                ok = true                          // it answered: go on, like the desktop app
+            } catch (e: Exception) {
+                last = e.message ?: e.toString()
+                ptp.log("  $last")
             }
+            if (ok) break
         }
+        if (!ok) throw UsbIoException("$last. Tried ${tries.size} ways; tap Copy log and send it.")
 
         var r = ptp.transact(Ptp.OC_OPEN_SESSION, intArrayOf(1))
         if (r.code == Ptp.RC_SESSION_ALREADY_OPEN) {
