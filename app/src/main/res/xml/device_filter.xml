@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Leica Camera AG USB vendor id 0x1A98 (Q3 = product 0x2376, Q3 43 = 0x237A) -->
+    <usb-device vendor-id="6808" />
+</resources>

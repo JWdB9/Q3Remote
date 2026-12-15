@@ -1,0 +1,296 @@
+package com.jw.tether
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.abs
+import kotlin.math.pow
+import kotlin.math.roundToLong
+
+/** PTP operation, response and property codes used by this app. */
+object Ptp {
+    // Standard operations
+    const val OC_GET_DEVICE_INFO = 0x1001
+    const val OC_OPEN_SESSION = 0x1002
+    const val OC_CLOSE_SESSION = 0x1003
+    const val OC_INITIATE_CAPTURE = 0x100E
+    const val OC_GET_DEVICE_PROP_DESC = 0x1014
+    const val OC_SET_DEVICE_PROP_VALUE = 0x1016
+    const val OC_GET_STREAM_INFO = 0x1024
+    const val OC_GET_STREAM = 0x1025
+
+    // Leica vendor operations
+    const val OC_LEICA_LE_OPEN_SESSION = 0x9005
+    const val OC_LEICA_LE_CLOSE_SESSION = 0x9006
+    const val OC_LEICA_LE_GET_STREAM_DATA = 0x9025
+
+    // Responses
+    const val RC_OK = 0x2001
+    const val RC_DEVICE_BUSY = 0x2019
+    const val RC_SESSION_ALREADY_OPEN = 0x201E
+
+    // Standard properties
+    const val DPC_FNUMBER = 0x5007
+    const val DPC_EXPOSURE_TIME = 0x500D
+    const val DPC_EXPOSURE_INDEX = 0x500F
+    const val DPC_EXPOSURE_BIAS = 0x5010
+    const val DPC_ENABLED_STREAMS = 0x5021
+
+    // Leica properties (observed on the Q3 family)
+    const val DPC_LEICA_ISO = 0xD0EC
+    const val DPC_LEICA_SHUTTER = 0xD03C   // 1/256 stop units: t = 2^(-v/256) s
+
+    // Data types
+    const val T_INT8 = 1; const val T_UINT8 = 2; const val T_INT16 = 3; const val T_UINT16 = 4
+    const val T_INT32 = 5; const val T_UINT32 = 6; const val T_INT64 = 7; const val T_UINT64 = 8
+    const val T_STRING = 0xFFFF
+}
+
+/** Little-endian reader for PTP datasets. */
+private class Le(val b: ByteArray) {
+    private val bb = ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN)
+    fun u8() = bb.get().toInt() and 0xFF
+    fun u16() = bb.short.toInt() and 0xFFFF
+    fun u32() = bb.int.toLong() and 0xFFFFFFFFL
+    fun u16Array(): List<Int> = List(u32().toInt()) { u16() }
+    fun string(): String {
+        val n = u8()
+        if (n == 0) return ""
+        val sb = StringBuilder()
+        repeat(n) { val c = u16(); if (c != 0) sb.append(c.toChar()) }
+        return sb.toString()
+    }
+    fun value(type: Int): Long = when (type) {
+        Ptp.T_INT8 -> bb.get().toLong()
+        Ptp.T_UINT8 -> (bb.get().toLong() and 0xFF)
+        Ptp.T_INT16 -> bb.short.toLong()
+        Ptp.T_UINT16 -> (bb.short.toLong() and 0xFFFF)
+        Ptp.T_INT32 -> bb.int.toLong()
+        Ptp.T_UINT32 -> (bb.int.toLong() and 0xFFFFFFFFL)
+        Ptp.T_INT64, Ptp.T_UINT64 -> bb.long
+        Ptp.T_STRING -> { string(); 0L }
+        else -> throw IllegalArgumentException("Unsupported data type $type")
+    }
+}
+
+private fun encode(type: Int, v: Long): ByteArray {
+    val size = when (type) {
+        Ptp.T_INT8, Ptp.T_UINT8 -> 1
+        Ptp.T_INT16, Ptp.T_UINT16 -> 2
+        Ptp.T_INT32, Ptp.T_UINT32 -> 4
+        Ptp.T_INT64, Ptp.T_UINT64 -> 8
+        else -> throw IllegalArgumentException("Unsupported data type $type")
+    }
+    val bb = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
+    when (size) {
+        1 -> bb.put(v.toByte())
+        2 -> bb.putShort(v.toShort())
+        4 -> bb.putInt(v.toInt())
+        else -> bb.putLong(v)
+    }
+    return bb.array()
+}
+
+class PropDesc(val code: Int, val type: Int, val writable: Boolean, val current: Long, val values: List<Long>)
+
+enum class Kind(val label: String) { SHUTTER("Shutter"), APERTURE("Aperture"), ISO("ISO"), EV("EV") }
+
+class Control(val kind: Kind, val code: Int, @Volatile var desc: PropDesc) {
+    val text: String get() = format(kind, code, desc.current)
+
+    companion object {
+        fun format(kind: Kind, code: Int, v: Long): String = when (kind) {
+            Kind.ISO -> if (v == 0L || v == 0xFFFFL || v == 0xFFFFFFL || v == 0xFFFFFFFFL) "Auto" else "$v"
+            Kind.APERTURE -> "f/" + trim("%.1f".format(v / 100.0))
+            Kind.EV -> {
+                val ev = v / 1000.0
+                if (abs(ev) < 0.05) "±0" else "%+.1f".format(ev)
+            }
+            Kind.SHUTTER -> when {
+                code == Ptp.DPC_EXPOSURE_TIME && v == 0xFFFFFFFFL -> "Bulb"
+                code == Ptp.DPC_EXPOSURE_TIME && v == 0L -> "Auto"
+                code == Ptp.DPC_EXPOSURE_TIME -> seconds(v / 10000.0)
+                else -> seconds(2.0.pow(-v / 256.0))
+            }
+        }
+
+        private fun seconds(s: Double): String =
+            if (s >= 0.4) trim("%.1f".format(s)) + "s" else "1/" + (1.0 / s).roundToLong()
+
+        private fun trim(s: String) = if (s.endsWith(".0") || s.endsWith(",0")) s.dropLast(2) else s
+    }
+}
+
+/** Remote-control session with a camera over PTP/USB. */
+class Camera(private val ptp: PtpUsb) {
+    var model = "Camera"; private set
+    private var ops: Set<Int> = emptySet()
+    private var props: Set<Int> = emptySet()
+    private var liveOp = 0
+
+    fun connect() {
+        var r = ptp.transact(Ptp.OC_OPEN_SESSION, intArrayOf(1))
+        if (r.code == Ptp.RC_SESSION_ALREADY_OPEN) {
+            ptp.transact(Ptp.OC_CLOSE_SESSION)
+            r = ptp.transact(Ptp.OC_OPEN_SESSION, intArrayOf(1))
+        }
+        if (!r.ok) throw PtpException(r.code, Ptp.OC_OPEN_SESSION)
+        readDeviceInfo()
+
+        // Leica remote-control session: unlocks the vendor commands (live view, settings).
+        if (Ptp.OC_LEICA_LE_OPEN_SESSION in ops) {
+            ptp.call(Ptp.OC_LEICA_LE_OPEN_SESSION, intArrayOf(0))
+            readDeviceInfo()
+        }
+    }
+
+    fun disconnect() {
+        try { if (Ptp.OC_LEICA_LE_CLOSE_SESSION in ops) ptp.transact(Ptp.OC_LEICA_LE_CLOSE_SESSION, timeoutMs = 1500) } catch (_: Exception) {}
+        try { ptp.transact(Ptp.OC_CLOSE_SESSION, timeoutMs = 1500) } catch (_: Exception) {}
+        ptp.close()
+    }
+
+    private fun readDeviceInfo() {
+        val d = ptp.call(Ptp.OC_GET_DEVICE_INFO).data ?: return
+        val r = Le(d)
+        r.u16(); r.u32(); r.u16(); r.string(); r.u16()   // version, vendor ext id/version/desc, functional mode
+        ops = r.u16Array().toSet()
+        r.u16Array()                                      // events
+        props = r.u16Array().toSet()
+        r.u16Array(); r.u16Array()                        // capture + image formats
+        val maker = r.string()
+        val m = r.string()
+        model = listOf(maker, m).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Camera" }
+    }
+
+    // ---------- settings ----------
+
+    fun getDesc(code: Int): PropDesc {
+        val d = ptp.call(Ptp.OC_GET_DEVICE_PROP_DESC, intArrayOf(code)).data
+            ?: throw IllegalStateException("Empty property description")
+        val r = Le(d)
+        val pc = r.u16()
+        val type = r.u16()
+        val writable = r.u8() == 1
+        r.value(type)                     // factory default
+        val current = r.value(type)
+        val values = when (r.u8()) {
+            1 -> {                        // range
+                val min = r.value(type); val max = r.value(type); var step = r.value(type)
+                if (code == Ptp.DPC_LEICA_SHUTTER && step < 64) step = 0 // build 1/3-stop ladder below
+                rangeValues(min, max, step)
+            }
+            2 -> List(r.u16()) { r.value(type) }   // enumeration
+            else -> emptyList()
+        }
+        return PropDesc(pc, type, writable, current, values)
+    }
+
+    private fun rangeValues(min: Long, max: Long, step: Long): List<Long> {
+        if (max <= min) return listOf(min)
+        if (step <= 0) {                  // 1/3-stop ladder in 1/256-stop units
+            val out = ArrayList<Long>()
+            var k = Math.floorDiv(min * 3, 256L)
+            while (true) {
+                val v = (k * 256.0 / 3.0).roundToLong()
+                if (v > max) break
+                if (v >= min) out.add(v)
+                k++
+            }
+            return out
+        }
+        val count = (max - min) / step + 1
+        val s = if (count > 300) (max - min) / 299 else step
+        return generateSequence(min) { it + s }.takeWhile { it <= max }.toList()
+    }
+
+    /** The exposure controls this camera exposes as writable, in display order. */
+    fun findControls(): List<Control> {
+        val candidates = listOf(
+            Kind.SHUTTER to listOf(Ptp.DPC_EXPOSURE_TIME, Ptp.DPC_LEICA_SHUTTER),
+            Kind.APERTURE to listOf(Ptp.DPC_FNUMBER),
+            Kind.ISO to listOf(Ptp.DPC_LEICA_ISO, Ptp.DPC_EXPOSURE_INDEX),
+            Kind.EV to listOf(Ptp.DPC_EXPOSURE_BIAS),
+        )
+        val out = ArrayList<Control>()
+        for ((kind, codes) in candidates) {
+            for (code in codes) {
+                if (code !in props) continue
+                val desc = try { getDesc(code) } catch (_: Exception) { null } ?: continue
+                out.add(Control(kind, code, desc))
+                break
+            }
+        }
+        return out
+    }
+
+    fun refresh(c: Control) { c.desc = getDesc(c.code) }
+
+    /** Move a setting one step. Returns false if the camera refused (e.g. the dial is not on A). */
+    fun step(c: Control, dir: Int): Boolean {
+        refresh(c)
+        val d = c.desc
+        if (!d.writable || d.values.size < 2) return false
+        var idx = d.values.indexOf(d.current)
+        if (idx < 0) idx = d.values.indices.minByOrNull { abs(d.values[it] - d.current) } ?: 0
+        val next = (idx + dir).coerceIn(0, d.values.size - 1)
+        if (next == idx) return true
+        val r = ptp.transact(Ptp.OC_SET_DEVICE_PROP_VALUE, intArrayOf(c.code), encode(d.type, d.values[next]))
+        refresh(c)
+        return r.ok
+    }
+
+    // ---------- shutter ----------
+
+    fun capture() {
+        repeat(10) {
+            val r = ptp.transact(Ptp.OC_INITIATE_CAPTURE, intArrayOf(0, 0), timeoutMs = 20000)
+            if (r.ok) return
+            if (r.code != Ptp.RC_DEVICE_BUSY) throw PtpException(r.code, Ptp.OC_INITIATE_CAPTURE)
+            Thread.sleep(300)
+        }
+        throw PtpException(Ptp.RC_DEVICE_BUSY, Ptp.OC_INITIATE_CAPTURE)
+    }
+
+    // ---------- live view ----------
+
+    fun startLiveView(): Boolean {
+        liveOp = when {
+            Ptp.OC_LEICA_LE_GET_STREAM_DATA in ops -> Ptp.OC_LEICA_LE_GET_STREAM_DATA
+            Ptp.OC_GET_STREAM in ops -> Ptp.OC_GET_STREAM
+            else -> return false
+        }
+        if (Ptp.DPC_ENABLED_STREAMS in props) {
+            val type = try { getDesc(Ptp.DPC_ENABLED_STREAMS).type } catch (_: Exception) { Ptp.T_UINT32 }
+            ptp.transact(Ptp.OC_SET_DEVICE_PROP_VALUE, intArrayOf(Ptp.DPC_ENABLED_STREAMS), encode(type, 1))
+        }
+        if (Ptp.OC_GET_STREAM_INFO in ops) {
+            try { ptp.transact(Ptp.OC_GET_STREAM_INFO, intArrayOf(1)) } catch (_: Exception) {}
+        }
+        return true
+    }
+
+    /** One live-view frame, or null if the camera had nothing ready. */
+    fun liveFrame(): Bitmap? {
+        if (liveOp == 0) return null
+        val r = ptp.transact(liveOp)
+        if (!r.ok) return null
+        val d = r.data ?: return null
+        val start = indexOf(d, 0xFF, 0xD8, 0)
+        if (start < 0) return null
+        var end = lastIndexOf(d, 0xFF, 0xD9)
+        end = if (end > start) end + 2 else d.size
+        return BitmapFactory.decodeByteArray(d, start, end - start)
+    }
+
+    private fun indexOf(d: ByteArray, a: Int, b: Int, from: Int): Int {
+        for (i in from until d.size - 1) if ((d[i].toInt() and 0xFF) == a && (d[i + 1].toInt() and 0xFF) == b) return i
+        return -1
+    }
+
+    private fun lastIndexOf(d: ByteArray, a: Int, b: Int): Int {
+        for (i in d.size - 2 downTo 0) if ((d[i].toInt() and 0xFF) == a && (d[i + 1].toInt() and 0xFF) == b) return i
+        return -1
+    }
+}
