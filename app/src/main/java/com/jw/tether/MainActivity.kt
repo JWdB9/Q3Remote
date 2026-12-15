@@ -1,6 +1,7 @@
 package com.jw.tether
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -24,6 +25,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -36,11 +38,13 @@ class MainActivity : Activity() {
         private const val ACTION_PERMISSION = "com.jw.tether.USB_PERMISSION"
         private const val LEICA_VENDOR = 0x1A98
 
-        private const val BG = 0xFF0E0E0E.toInt()
+        private const val BG = 0xFF000000.toInt()
         private const val PANEL = 0xFF1A1A1A.toInt()
         private const val TEXT = 0xFFEDEDED.toInt()
         private const val DIM = 0xFF8A8A8A.toInt()
         private const val ACCENT = 0xFFF2B33D.toInt()
+        private const val RED = 0xFFE20612.toInt()     // Leica/LG1050 red, same as the other apps
+        private const val BORDER = 0xFF4A4A4A.toInt()
     }
 
     private lateinit var usb: UsbManager
@@ -55,13 +59,38 @@ class MainActivity : Activity() {
 
     private lateinit var status: TextView
     private lateinit var connectBtn: TextView
-    private lateinit var logBtn: TextView
     private val logText = StringBuilder()
     private lateinit var preview: ImageView
     private lateinit var placeholder: TextView
     private lateinit var controlRow: LinearLayout
     private lateinit var shutter: View
+    private lateinit var picker: HorizontalScrollView
+    private lateinit var pickerRow: LinearLayout
+    private lateinit var thumb: ImageView
+    private var logoFont: Typeface? = null
+    private val boxes = HashMap<Kind, TextView>()
     private val valueViews = HashMap<Kind, TextView>()
+    private var pickerKind: Kind? = null
+
+    /** Controls in the Leica display order: F, S, ISO, EV. */
+    private fun ordered(): List<Control> {
+        val order = listOf(Kind.APERTURE, Kind.SHUTTER, Kind.ISO, Kind.EV)
+        return controls.sortedBy { order.indexOf(it.kind).let { i -> if (i < 0) 99 else i } }
+    }
+
+    private fun boxLabel(k: Kind) = when (k) {
+        Kind.APERTURE -> "F"; Kind.SHUTTER -> "S"; Kind.ISO -> "ISO"; Kind.EV -> "EV"
+    }
+
+    /** Short value for a box: aperture without "f/", EV without a leading "+". */
+    private fun boxValue(c: Control): String {
+        val t = c.text
+        return when (c.kind) {
+            Kind.APERTURE -> t.removePrefix("f/")
+            Kind.EV -> t.removePrefix("+").let { if (it == "±0") "0" else it }
+            else -> t
+        }
+    }
 
     // ---------- lifecycle ----------
 
@@ -102,6 +131,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         installCrashCatcher()
         usb = getSystemService(Context.USB_SERVICE) as UsbManager
+        logoFont = try { Typeface.createFromAsset(assets, "LG1050_JW.ttf") } catch (_: Exception) { null }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = BG
         window.navigationBarColor = BG
@@ -235,8 +265,10 @@ class MainActivity : Activity() {
                 ui.post {
                     controls = found
                     buildControls()
-                    connectBtn.text = "Disconnect"
-                    setStatus(cam.model + if (hasLive) "" else " · no live view")
+                    connectBtn.text = "✕"
+                    setStatus(if (hasLive) "" else "no live view")
+                    placeholder.gravity = Gravity.CENTER
+                    placeholder.textSize = 14f
                     placeholder.visibility = if (hasLive) View.GONE else View.VISIBLE
                     if (!hasLive) placeholder.text = "Live view not available.\nShutter and settings still work."
                     if (hasLive) startLiveLoop()
@@ -265,12 +297,15 @@ class MainActivity : Activity() {
         if (cam != null) worker.execute { cam.disconnect() }
         ui.post {
             controls = emptyList()
+            closePicker()
             buildControls()
             preview.setImageDrawable(null)
+            thumb.setImageDrawable(null)
             placeholder.gravity = Gravity.CENTER
             placeholder.textSize = 14f
             placeholder.text = "Connect the camera with a USB-C cable"
             placeholder.visibility = View.VISIBLE
+            setStatus("")
             connectBtn.text = "Connect"
         }
     }
@@ -317,26 +352,33 @@ class MainActivity : Activity() {
         val cam = camera ?: return
         if (busy) return
         busy = true
+        closePicker()
         shutter.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         shutter.alpha = 0.5f
         worker.execute {
-            val msg = try { cam.capture(); null } catch (e: Exception) { "Shutter failed: ${e.message}" }
+            val msg = try { cam.capture(); log("Shutter: OK"); null }
+                catch (e: Throwable) { log("Shutter FAILED: ${e.message}"); "Shutter failed: ${e.message}" }
             ui.post {
                 busy = false
                 shutter.alpha = 1f
                 if (msg != null) setStatus(msg)
-                else { preview.animate().alpha(0.2f).setDuration(60).withEndAction { preview.animate().alpha(1f).setDuration(160) } }
+                else {
+                    (preview.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.let { thumb.setImageBitmap(it) }
+                    preview.animate().alpha(0.2f).setDuration(60).withEndAction { preview.animate().alpha(1f).setDuration(160) }
+                }
             }
         }
     }
 
-    private fun stepControl(c: Control, dir: Int) {
+    /** Set a control to a chosen value (from the picker). */
+    private fun chooseValue(c: Control, value: Long) {
         val cam = camera ?: return
+        closePicker()
         worker.execute {
-            val ok = try { cam.step(c, dir) } catch (_: Exception) { false }
+            val ok = try { cam.set(c, value) } catch (e: Exception) { log("set ${boxLabel(c.kind)} FAILED: ${e.message}"); false }
             ui.post {
                 updateValues()
-                if (!ok) setStatus("${c.kind.label} is set on the camera (dial/ring not on A?)")
+                if (!ok) setStatus("${boxLabel(c.kind)} is set on the camera — turn its dial/ring to A to change it here")
             }
         }
     }
@@ -352,36 +394,58 @@ class MainActivity : Activity() {
     private fun copyLog() {
         val all = synchronized(logText) { logText.toString() }
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("Tether log", all.ifEmpty { "(log is empty)" }))
+        cm.setPrimaryClip(ClipData.newPlainText("Q3 log", all.ifEmpty { "(log is empty)" }))
         Toast.makeText(this, "Log copied", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showMenu() {
+        AlertDialog.Builder(this)
+            .setItems(arrayOf("Copy log", if (camera == null) "Connect" else "Disconnect")) { _, i ->
+                when (i) {
+                    0 -> copyLog()
+                    1 -> onConnectClicked()
+                }
+            }
+            .show()
     }
 
     private fun buildUi(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(BG)
-            setPadding(dp(16), dp(28), dp(16), dp(20))
+            setPadding(dp(14), dp(22), dp(14), dp(10))
         }
 
-        // top bar
+        // top bar: Q3 logo (red, LG1050), status, connect / close
         val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        status = TextView(this).apply {
-            text = "Not connected"
-            setTextIsSelectable(true)
-            setTextColor(DIM)
-            textSize = 13f
+        val logo = TextView(this).apply {
+            text = "Q3"
+            setTextColor(RED)
+            textSize = 30f
+            logoFont?.let { typeface = it }
         }
-        connectBtn = pill("Connect").apply { setOnClickListener { onConnectClicked() } }
-        logBtn = pill("Copy log").apply { setOnClickListener { copyLog() } }
+        status = TextView(this).apply {
+            text = ""
+            setTextColor(DIM)
+            textSize = 12f
+            setPadding(dp(12), 0, dp(8), 0)
+        }
+        connectBtn = TextView(this).apply {
+            text = "Connect"
+            setTextColor(TEXT)
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(6), dp(6), dp(6))
+            setOnClickListener { onConnectClicked() }
+        }
+        top.addView(logo)
         top.addView(status, LinearLayout.LayoutParams(0, -2, 1f))
-        top.addView(logBtn, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) })
         top.addView(connectBtn)
         root.addView(top)
 
         // live view
         val frame = FrameLayout(this).apply {
-            background = GradientDrawable().apply { setColor(Color.BLACK); cornerRadius = dp(10).toFloat() }
-            clipToOutline = true
+            setBackgroundColor(Color.BLACK)
         }
         preview = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
         placeholder = TextView(this).apply {
@@ -392,106 +456,168 @@ class MainActivity : Activity() {
         }
         frame.addView(preview, FrameLayout.LayoutParams(-1, -1))
         frame.addView(placeholder, FrameLayout.LayoutParams(-1, -1))
-        root.addView(frame, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(14) })
+        root.addView(frame, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(10) })
 
-        // settings
-        controlRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        root.addView(controlRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
+        // value picker (hidden until a control box is tapped)
+        pickerRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        picker = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            addView(pickerRow, FrameLayout.LayoutParams(-2, -2))
+        }
+        root.addView(picker, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
 
-        // shutter
+        // control boxes: F S ISO EV
+        controlRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        root.addView(controlRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+
+        // bottom bar: thumbnail · shutter · menu
         shutter = View(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(TEXT)
-                setStroke(dp(5), BG)
-            }
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(TEXT) }
             setOnClickListener { shoot() }
             contentDescription = "Shutter"
         }
         val ring = FrameLayout(this).apply {
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setStroke(dp(3), TEXT) }
-            setPadding(dp(3), dp(3), dp(3), dp(3))
+            setPadding(dp(5), dp(5), dp(5), dp(5))
             addView(shutter, FrameLayout.LayoutParams(-1, -1))
         }
-        root.addView(ring, LinearLayout.LayoutParams(dp(84), dp(84)).apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            topMargin = dp(18)
-        })
-        val hint = TextView(this).apply {
-            text = "Volume buttons also fire the shutter"
-            setTextColor(DIM)
-            textSize = 11f
-            gravity = Gravity.CENTER
+        thumb = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = GradientDrawable().apply { cornerRadius = dp(6).toFloat(); setStroke(dp(1), BORDER) }
+            clipToOutline = true
         }
-        root.addView(hint, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        val menu = TextView(this).apply {
+            text = "☰"
+            setTextColor(TEXT)
+            textSize = 22f
+            gravity = Gravity.CENTER
+            setOnClickListener { showMenu() }
+        }
+        val bottom = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        bottom.addView(thumb, LinearLayout.LayoutParams(dp(46), dp(46)))
+        bottom.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        bottom.addView(ring, LinearLayout.LayoutParams(dp(72), dp(72)))
+        bottom.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        bottom.addView(menu, LinearLayout.LayoutParams(dp(46), dp(46)))
+        root.addView(bottom, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
+
+        // mode tabs (PHOTO active; others are placeholders for now)
+        val tabs = LinearLayout(this).apply { gravity = Gravity.CENTER }
+        for ((label, active) in listOf("SELF TIMER" to false, "PHOTO" to true, "VIDEO" to false)) {
+            tabs.addView(TextView(this).apply {
+                text = label
+                setTextColor(if (active) TEXT else DIM)
+                textSize = 13f
+                if (active) typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(14), dp(10), dp(14), dp(4))
+                if (!active) setOnClickListener { Toast.makeText(this@MainActivity, "$label not available yet", Toast.LENGTH_SHORT).show() }
+            })
+        }
+        root.addView(tabs, LinearLayout.LayoutParams(-1, -2))
 
         buildControls()
         return root
     }
 
-    private fun pill(label: String) = TextView(this).apply {
-        text = label
-        setTextColor(BG)
-        textSize = 13f
-        typeface = Typeface.DEFAULT_BOLD
-        setPadding(dp(16), dp(8), dp(16), dp(8))
-        background = GradientDrawable().apply { setColor(ACCENT); cornerRadius = dp(20).toFloat() }
+    private fun boxBackground(active: Boolean) = GradientDrawable().apply {
+        cornerRadius = dp(8).toFloat()
+        setStroke(dp(if (active) 2 else 1), if (active) RED else BORDER)
     }
 
     private fun buildControls() {
         controlRow.removeAllViews()
+        boxes.clear()
         valueViews.clear()
-        if (controls.isEmpty()) {
-            controlRow.addView(TextView(this).apply {
-                text = if (camera == null) "" else "No adjustable settings reported by the camera"
-                setTextColor(DIM)
-                textSize = 12f
-            })
-            return
-        }
-        controls.forEachIndexed { i, c ->
+        if (controls.isEmpty()) return
+        ordered().forEachIndexed { i, c ->
             val cell = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
-                background = GradientDrawable().apply { setColor(PANEL); cornerRadius = dp(10).toFloat() }
-                setPadding(0, dp(8), 0, dp(4))
             }
-            cell.addView(TextView(this).apply {
-                text = c.kind.label.uppercase()
-                setTextColor(DIM)
-                textSize = 10f
-                letterSpacing = 0.1f
-                gravity = Gravity.CENTER
-            })
-            val value = TextView(this).apply {
-                text = c.text
-                setTextColor(TEXT)
+            val box = TextView(this).apply {
+                text = boxValue(c)
                 textSize = 17f
                 typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER
-                setPadding(0, dp(2), 0, dp(2))
+                minWidth = dp(72)
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                background = boxBackground(false)
+                setOnClickListener { openPicker(c) }
             }
-            valueViews[c.kind] = value
-            cell.addView(value)
-            val arrows = LinearLayout(this)
-            arrows.addView(arrow("–") { stepControl(c, -1) }, LinearLayout.LayoutParams(0, dp(40), 1f))
-            arrows.addView(arrow("+") { stepControl(c, +1) }, LinearLayout.LayoutParams(0, dp(40), 1f))
-            cell.addView(arrows, LinearLayout.LayoutParams(-1, -2))
-            controlRow.addView(cell, LinearLayout.LayoutParams(0, -2, 1f).apply {
-                if (i > 0) leftMargin = dp(8)
+            boxes[c.kind] = box
+            valueViews[c.kind] = box
+            cell.addView(box)
+            cell.addView(TextView(this).apply {
+                text = boxLabel(c.kind)
+                setTextColor(DIM)
+                textSize = 11f
+                letterSpacing = 0.08f
+                gravity = Gravity.CENTER
+                setPadding(0, dp(6), 0, 0)
             })
+            controlRow.addView(cell, LinearLayout.LayoutParams(-2, -2).apply {
+                if (i > 0) leftMargin = dp(18)
+            })
+        }
+        updateValues()
+    }
+
+    /** Red "A <value>" when the camera lets this be set remotely (dial on A); white value otherwise. */
+    private fun updateValues() {
+        for (c in controls) {
+            val box = boxes[c.kind] ?: continue
+            val auto = c.desc.writable
+            box.text = if (auto) "A ${boxValue(c)}" else boxValue(c)
+            box.setTextColor(if (auto) RED else TEXT)
         }
     }
 
-    private fun arrow(s: String, onClick: () -> Unit) = TextView(this).apply {
-        text = s
-        setTextColor(ACCENT)
-        textSize = 22f
-        gravity = Gravity.CENTER
-        setOnClickListener { onClick() }
+    private fun fmtValue(c: Control, v: Long): String {
+        val s = Control.format(c.kind, c.code, v)
+        return when (c.kind) {
+            Kind.APERTURE -> s.removePrefix("f/")
+            Kind.EV -> s.removePrefix("+").let { if (it == "±0") "0" else it }
+            else -> s
+        }
     }
 
-    private fun updateValues() {
-        for (c in controls) valueViews[c.kind]?.text = c.text
+    private fun openPicker(c: Control) {
+        if (pickerKind == c.kind) { closePicker(); return }
+        if (!c.desc.writable) {
+            setStatus("${boxLabel(c.kind)} is set on the camera — turn its dial/ring to A to change it here")
+            return
+        }
+        val values = c.desc.values
+        if (values.size < 2) { setStatus("${boxLabel(c.kind)} has no adjustable values"); return }
+        pickerKind = c.kind
+        for ((k, b) in boxes) b.background = boxBackground(k == c.kind)
+        pickerRow.removeAllViews()
+        var currentView: View? = null
+        for (v in values) {
+            val isCur = v == c.desc.current
+            val tv = TextView(this).apply {
+                text = fmtValue(c, v)
+                setTextColor(if (isCur) RED else TEXT)
+                textSize = 16f
+                if (isCur) typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                setOnClickListener { chooseValue(c, v) }
+            }
+            if (isCur) currentView = tv
+            pickerRow.addView(tv)
+        }
+        picker.visibility = View.VISIBLE
+        currentView?.let { cv -> picker.post { picker.scrollTo(cv.left - picker.width / 2 + cv.width / 2, 0) } }
+    }
+
+    private fun closePicker() {
+        pickerKind = null
+        if (::picker.isInitialized) picker.visibility = View.GONE
+        for (b in boxes.values) b.background = boxBackground(false)
     }
 }

@@ -286,6 +286,13 @@ class Camera(private val ptp: PtpUsb) {
 
     fun refresh(c: Control) { c.desc = getDesc(c.code) }
 
+    /** Set a control to a specific value. Returns false if the camera refused it. */
+    fun set(c: Control, value: Long): Boolean {
+        val r = ptp.transact(Ptp.OC_SET_DEVICE_PROP_VALUE, intArrayOf(c.code), encode(c.desc.type, value))
+        refresh(c)
+        return r.ok
+    }
+
     /** Move a setting one step. Returns false if the camera refused (e.g. the dial is not on A). */
     fun step(c: Control, dir: Int): Boolean {
         refresh(c)
