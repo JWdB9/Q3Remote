@@ -145,9 +145,31 @@ class MainActivity : Activity() {
         val d = findCamera()
         if (d == null) {
             setStatus("No camera found. Connect it with a USB-C cable and switch it on.")
+            logUsbDevices()
             return
         }
         requestAndConnect(d)
+    }
+
+    /** List every USB device the phone currently sees, into the log (for "No camera found"). */
+    private fun logUsbDevices() {
+        synchronized(logText) { logText.setLength(0) }
+        val v = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { "?" }
+        log("Tether $v · ${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
+        val all = usb.deviceList.values
+        log("USB devices seen: ${all.size}")
+        for (d in all) {
+            log(try { PtpUsb.describe(d) } catch (e: Exception) { "  describe failed: ${e.message}" })
+            log("  name=${d.deviceName} perm=${usb.hasPermission(d)}")
+        }
+        if (all.isEmpty()) log("The phone sees no USB device at all. The camera is not on the USB bus right now.")
+        val all2 = synchronized(logText) { logText.toString() }
+        ui.post {
+            placeholder.gravity = Gravity.TOP or Gravity.START
+            placeholder.textSize = 10f
+            placeholder.text = all2
+            placeholder.visibility = View.VISIBLE
+        }
     }
 
     private fun requestAndConnect(device: UsbDevice) {
