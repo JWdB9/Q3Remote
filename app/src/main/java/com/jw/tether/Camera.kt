@@ -125,6 +125,8 @@ class Control(val kind: Kind, val code: Int, @Volatile var desc: PropDesc) {
 
 /** Remote-control session with a camera over PTP/USB. */
 class Camera(private val ptp: PtpUsb) {
+    private val MAX_VALUES = 400          // a settings picker never needs more than this
+
     var model = "Camera"; private set
     private var ops: Set<Int> = emptySet()
     private var props: Set<Int> = emptySet()
@@ -227,22 +229,24 @@ class Camera(private val ptp: PtpUsb) {
         val current = r.value(type)
         val values = when (r.u8()) {
             1 -> {                        // range
-                val min = r.value(type); val max = r.value(type); var step = r.value(type)
-                if (code == Ptp.DPC_LEICA_SHUTTER && step < 64) step = 0 // build 1/3-stop ladder below
-                rangeValues(min, max, step)
+                val min = r.value(type); val max = r.value(type); val step = r.value(type)
+                // The Leica shutter is a 1/256-stop scale; build a 1/3-stop ladder when the
+                // camera's own step is finer than that. Any other property uses its own step.
+                val ladder = code == Ptp.DPC_LEICA_SHUTTER && step in 1 until 64
+                rangeValues(min, max, step, ladder)
             }
-            2 -> List(r.u16()) { r.value(type) }   // enumeration
+            2 -> List(minOf(r.u16(), MAX_VALUES)) { r.value(type) }   // enumeration
             else -> emptyList()
         }
         return PropDesc(pc, type, writable, current, values)
     }
 
-    private fun rangeValues(min: Long, max: Long, step: Long): List<Long> {
+    private fun rangeValues(min: Long, max: Long, step: Long, ladder: Boolean): List<Long> {
         if (max <= min) return listOf(min)
-        if (step <= 0) {                  // 1/3-stop ladder in 1/256-stop units
+        if (ladder) {                     // 1/3-stop ladder in 1/256-stop units
             val out = ArrayList<Long>()
             var k = Math.floorDiv(min * 3, 256L)
-            while (true) {
+            while (out.size < MAX_VALUES) {
                 val v = (k * 256.0 / 3.0).roundToLong()
                 if (v > max) break
                 if (v >= min) out.add(v)
@@ -250,9 +254,14 @@ class Camera(private val ptp: PtpUsb) {
             }
             return out
         }
-        val count = (max - min) / step + 1
-        val s = if (count > 300) (max - min) / 299 else step
-        return generateSequence(min) { it + s }.takeWhile { it <= max }.toList()
+        // Linear range, capped so an outsized or mis-parsed range can never blow up memory.
+        val s = if (step <= 0) 1L else step
+        val count = (max - min) / s + 1
+        val stride = if (count > MAX_VALUES) (max - min) / (MAX_VALUES - 1) else s
+        val out = ArrayList<Long>()
+        var v = min
+        while (v <= max && out.size < MAX_VALUES) { out.add(v); v += stride }
+        return out
     }
 
     /** The exposure controls this camera exposes as writable, in display order. */
