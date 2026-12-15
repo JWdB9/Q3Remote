@@ -2,6 +2,7 @@ package com.jw.tether
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.SystemClock
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
@@ -129,19 +130,54 @@ class Camera(private val ptp: PtpUsb) {
     private var props: Set<Int> = emptySet()
     private var liveOp = 0
 
-    fun connect() {
+    /**
+     * Same order as the desktop tether app that works on the Q3: GetDeviceInfo outside a
+     * session, OpenSession, then the Leica session. The first exchange is retried for a
+     * while, because a camera that is still starting up (or showing a USB prompt on its
+     * screen) does not take commands yet. [progress] gets short status lines.
+     */
+    fun connect(progress: (String) -> Unit = {}) {
+        val deadline = SystemClock.elapsedRealtime() + 20_000
+        var attempt = 1
+        while (true) {
+            try {
+                readDeviceInfo(timeoutMs = 3000)
+                break
+            } catch (e: PtpException) {
+                break                              // it answered: go on, like the desktop app
+            } catch (e: UsbIoException) {
+                if (SystemClock.elapsedRealtime() > deadline) throw UsbIoException(
+                    "${e.message}. The camera does not take commands: check its screen for a USB " +
+                        "prompt, close Leica FOTOS, or replug the cable."
+                )
+                attempt++
+                val note = try { ptp.recover() } catch (_: Exception) { "" }
+                progress("Waiting for the camera (try $attempt)… ${e.message}" + if (note.isNotEmpty()) " [$note]" else "")
+                Thread.sleep(700)
+            }
+        }
+
         var r = ptp.transact(Ptp.OC_OPEN_SESSION, intArrayOf(1))
         if (r.code == Ptp.RC_SESSION_ALREADY_OPEN) {
             ptp.transact(Ptp.OC_CLOSE_SESSION)
             r = ptp.transact(Ptp.OC_OPEN_SESSION, intArrayOf(1))
         }
         if (!r.ok) throw PtpException(r.code, Ptp.OC_OPEN_SESSION)
-        readDeviceInfo()
+        if (ops.isEmpty()) try { readDeviceInfo() } catch (_: PtpException) {}
 
         // Leica remote-control session: unlocks the vendor commands (live view, settings).
+        // Optional: if the camera refuses, shutter and standard settings may still work.
         if (Ptp.OC_LEICA_LE_OPEN_SESSION in ops) {
-            ptp.call(Ptp.OC_LEICA_LE_OPEN_SESSION, intArrayOf(0))
-            readDeviceInfo()
+            val until = SystemClock.elapsedRealtime() + 5000
+            while (true) {
+                val le = ptp.transact(Ptp.OC_LEICA_LE_OPEN_SESSION, intArrayOf(0))
+                if (le.ok) { readDeviceInfo(); break }
+                if (le.code != Ptp.RC_DEVICE_BUSY || SystemClock.elapsedRealtime() > until) {
+                    progress("Leica session refused (0x%04X), continuing without it".format(le.code))
+                    break
+                }
+                Thread.sleep(300)
+            }
         }
     }
 
@@ -151,8 +187,8 @@ class Camera(private val ptp: PtpUsb) {
         ptp.close()
     }
 
-    private fun readDeviceInfo() {
-        val d = ptp.call(Ptp.OC_GET_DEVICE_INFO).data ?: return
+    private fun readDeviceInfo(timeoutMs: Int = 5000) {
+        val d = ptp.call(Ptp.OC_GET_DEVICE_INFO, timeoutMs = timeoutMs).data ?: return
         val r = Le(d)
         r.u16(); r.u32(); r.u16(); r.string(); r.u16()   // version, vendor ext id/version/desc, functional mode
         ops = r.u16Array().toSet()

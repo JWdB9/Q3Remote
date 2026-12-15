@@ -8,6 +8,7 @@ import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.os.Build
+import android.os.SystemClock
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -18,12 +19,20 @@ class PtpResponse(val code: Int, val params: IntArray, val data: ByteArray?) {
     val ok: Boolean get() = code == Ptp.RC_OK
 }
 
+/** The camera answered, but not with OK. */
 class PtpException(val code: Int, op: Int) :
     IOException("Camera refused 0x%04X (response 0x%04X)".format(op, code))
+
+/** A USB transfer failed: the camera did not answer at all. */
+class UsbIoException(msg: String) : IOException(msg)
 
 /**
  * Minimal PTP-over-USB transport (ISO 15740 bulk-only container protocol).
  * One transaction at a time; every call is synchronized.
+ *
+ * Opening only claims the interface, like the desktop tether app that works on the Q3:
+ * no device reset, no SET_INTERFACE, no clear-halt. Those are only used by [recover]
+ * after a transfer has failed.
  */
 class PtpUsb private constructor(
     private val conn: UsbDeviceConnection,
@@ -32,8 +41,13 @@ class PtpUsb private constructor(
     private val epOut: UsbEndpoint,
 ) {
     private var transactionId = 0
+    private var sessionOpen = false
     private val chunk = if (Build.VERSION.SDK_INT >= 28) 512 * 1024 else 16 * 1024
     private val readBuf = ByteArray(chunk)
+    private val writeBuf = ByteArray(16 * 1024)
+
+    /** Bytes read past the end of the last container (the next container's start). */
+    private var pending: ByteArray? = null
 
     companion object {
         private const val TYPE_COMMAND = 1
@@ -52,7 +66,7 @@ class PtpUsb private constructor(
                     val itf = cfg.getInterface(i)
                     sb.append(" if${itf.id}/${itf.alternateSetting} cls${itf.interfaceClass}")
                     val eps = (0 until itf.endpointCount).map { itf.getEndpoint(it) }
-                    sb.append(eps.joinToString(",", "[", "]") { "%02X".format(it.address) })
+                    sb.append(eps.joinToString(",", "[", "]") { "%02X/%d".format(it.address, it.maxPacketSize) })
                 }
             }
             return sb.toString()
@@ -103,26 +117,48 @@ class PtpUsb private constructor(
                 conn.close()
                 throw IOException("Could not claim the camera's USB interface")
             }
-            conn.setInterface(p.itf)
-            val ptp = PtpUsb(conn, p.itf, p.inEp, p.outEp)
-            ptp.reset()
-            return ptp
+            return PtpUsb(conn, p.itf, p.inEp, p.outEp)
         }
     }
 
-    /** PTP class "Device Reset" plus clearing any stalled endpoints, so a stuck camera starts clean. */
-    private fun reset() {
-        val ifNum = intf.id
-        conn.controlTransfer(0x21, 0x66, 0, ifNum, null, 0, 1000)    // PTP Device Reset Request
-        clearHalt(epOut)
-        clearHalt(epIn)
-        // Drain anything left over from an earlier session
+    /**
+     * Try to get a stuck camera talking again after a failed transfer: PTP class
+     * "Device Reset", clear endpoints the camera reports as stalled, drop stale data.
+     * Returns a short note of what was found, for the status line.
+     */
+    @Synchronized
+    fun recover(): String {
+        val notes = ArrayList<String>()
+        val st = deviceStatus()
+        if (st != null) notes.add("status 0x%04X".format(st))
+        val rc = conn.controlTransfer(0x21, 0x66, 0, intf.id, null, 0, 1000)    // PTP Device Reset Request
+        notes.add(if (rc < 0) "reset refused" else "reset ok")
+        for (ep in listOf(epOut, epIn)) {
+            if (isHalted(ep)) {
+                conn.controlTransfer(0x02, 0x01, 0, ep.address, null, 0, 1000) // CLEAR_FEATURE(ENDPOINT_HALT)
+                notes.add("cleared stall on %02X".format(ep.address))
+            }
+        }
+        pending = null
         while (conn.bulkTransfer(epIn, readBuf, readBuf.size, 100) > 0) { /* discard */ }
+        transactionId = 0
+        sessionOpen = false
+        return notes.joinToString(", ")
     }
 
-    private fun clearHalt(ep: UsbEndpoint) {
-        // CLEAR_FEATURE(ENDPOINT_HALT) to the endpoint
-        conn.controlTransfer(0x02, 0x01, 0, ep.address, null, 0, 1000)
+    /** PTP class "Get Device Status" (0x67): the response code, or null if not supported. */
+    private fun deviceStatus(): Int? {
+        val b = ByteArray(32)
+        val n = conn.controlTransfer(0xA1, 0x67, 0, intf.id, b, b.size, 1000)
+        if (n < 4) return null
+        return ByteBuffer.wrap(b, 0, n).order(ByteOrder.LITTLE_ENDIAN).getShort(2).toInt() and 0xFFFF
+    }
+
+    /** Standard GET_STATUS on an endpoint: bit 0 means halted (stalled). */
+    private fun isHalted(ep: UsbEndpoint): Boolean {
+        val b = ByteArray(2)
+        val n = conn.controlTransfer(0x82, 0x00, 0, ep.address, b, 2, 1000)
+        return n == 2 && (b[0].toInt() and 1) == 1
     }
 
     fun close() {
@@ -138,27 +174,37 @@ class PtpUsb private constructor(
         dataOut: ByteArray? = null,
         timeoutMs: Int = 5000,
     ): PtpResponse {
-        val tid = if (op == Ptp.OC_OPEN_SESSION) { transactionId = 0; 0 } else ++transactionId
+        // OpenSession and anything outside a session use transaction id 0.
+        val tid = when {
+            op == Ptp.OC_OPEN_SESSION -> { transactionId = 0; 0 }
+            !sessionOpen -> 0
+            else -> ++transactionId
+        }
 
         val cmdLen = HEADER + 4 * params.size
         val cmd = header(cmdLen, TYPE_COMMAND, op, tid)
         for (p in params) cmd.putInt(p)
-        write(cmd.array(), timeoutMs)
+        write(cmd.array(), timeoutMs, op)
 
         if (dataOut != null) {
             val dlen = HEADER + dataOut.size
             val d = header(dlen, TYPE_DATA, op, tid)
             d.put(dataOut)
-            write(d.array(), timeoutMs)
+            write(d.array(), timeoutMs, op)
         }
 
         var data: ByteArray? = null
-        var c = readContainer(timeoutMs)
+        var c = readContainer(timeoutMs, op)
         if (c.type == TYPE_DATA) {
             data = c.payload
-            c = readContainer(timeoutMs)
+            c = readContainer(timeoutMs, op)
         }
-        if (c.type != TYPE_RESPONSE) throw IOException("Unexpected USB container type ${c.type}")
+        if (c.type != TYPE_RESPONSE) throw UsbIoException("Unexpected USB container type ${c.type} for 0x%04X".format(op))
+
+        when {
+            op == Ptp.OC_OPEN_SESSION && (c.code == Ptp.RC_OK || c.code == Ptp.RC_SESSION_ALREADY_OPEN) -> sessionOpen = true
+            op == Ptp.OC_CLOSE_SESSION -> sessionOpen = false
+        }
 
         val bb = ByteBuffer.wrap(c.payload).order(ByteOrder.LITTLE_ENDIAN)
         val rp = IntArray(c.payload.size / 4) { bb.int }
@@ -176,35 +222,66 @@ class PtpUsb private constructor(
         ByteBuffer.allocate(len).order(ByteOrder.LITTLE_ENDIAN)
             .putInt(len).putShort(type.toShort()).putShort(code.toShort()).putInt(tid)
 
-    private fun write(bytes: ByteArray, timeoutMs: Int) {
+    /** Why a transfer that returned -1 failed: a timeout (camera not listening) or an error. */
+    private fun failure(what: String, op: Int, ep: UsbEndpoint, startMs: Long, timeoutMs: Int): UsbIoException {
+        val ms = SystemClock.elapsedRealtime() - startMs
+        val why = when {
+            ms >= timeoutMs - 50 -> "no answer within ${ms} ms"
+            isHalted(ep) -> "endpoint %02X stalled after ${ms} ms".format(ep.address)
+            else -> "error after ${ms} ms"
+        }
+        return UsbIoException("USB $what failed for 0x%04X: $why".format(op))
+    }
+
+    private fun write(bytes: ByteArray, timeoutMs: Int, op: Int) {
         var off = 0
         while (off < bytes.size) {
-            val n = minOf(16 * 1024, bytes.size - off)
-            val w = conn.bulkTransfer(epOut, bytes, off, n, timeoutMs)
-            if (w < 0) throw IOException("USB write failed")
+            val n = minOf(writeBuf.size, bytes.size - off)
+            val t0 = SystemClock.elapsedRealtime()
+            // The offset overload of bulkTransfer needs Android 9; copy instead so 8.x works too.
+            val w = if (off == 0) conn.bulkTransfer(epOut, bytes, n, timeoutMs)
+            else {
+                System.arraycopy(bytes, off, writeBuf, 0, n)
+                conn.bulkTransfer(epOut, writeBuf, n, timeoutMs)
+            }
+            if (w < 0) throw failure("write", op, epOut, t0, timeoutMs)
             off += w
         }
     }
 
+    /** One bulk-in transfer with data, skipping zero-length packets. */
+    private fun readSome(timeoutMs: Int, op: Int): ByteArray {
+        repeat(4) {
+            val t0 = SystemClock.elapsedRealtime()
+            val n = conn.bulkTransfer(epIn, readBuf, readBuf.size, timeoutMs)
+            if (n < 0) throw failure("read", op, epIn, t0, timeoutMs)
+            if (n > 0) return readBuf.copyOf(n)
+        }
+        throw UsbIoException("Camera sent no data for 0x%04X".format(op))
+    }
+
     private class Container(val type: Int, val code: Int, val payload: ByteArray)
 
-    private fun readContainer(timeoutMs: Int): Container {
-        var n = conn.bulkTransfer(epIn, readBuf, readBuf.size, timeoutMs)
-        if (n == 0) n = conn.bulkTransfer(epIn, readBuf, readBuf.size, timeoutMs) // zero-length packet
-        if (n < HEADER) throw IOException("USB read failed ($n)")
+    private fun readContainer(timeoutMs: Int, op: Int): Container {
+        val first = pending ?: readSome(timeoutMs, op)
+        pending = null
+        if (first.size < HEADER) throw UsbIoException("Short USB packet (${first.size} bytes) for 0x%04X".format(op))
 
-        val hb = ByteBuffer.wrap(readBuf, 0, n).order(ByteOrder.LITTLE_ENDIAN)
+        val hb = ByteBuffer.wrap(first).order(ByteOrder.LITTLE_ENDIAN)
         val len = hb.getInt(0)
         val type = hb.getShort(4).toInt() and 0xFFFF
         val code = hb.getShort(6).toInt() and 0xFFFF
-        if (len < HEADER || len > MAX_CONTAINER) throw IOException("Bad container length $len")
+        if (len < HEADER || len > MAX_CONTAINER) throw UsbIoException("Bad container length $len for 0x%04X".format(op))
 
         val out = ByteArrayOutputStream(len)
-        out.write(readBuf, 0, minOf(n, len))
+        out.write(first, 0, minOf(first.size, len))
+        // The response container can arrive in the same transfer as the end of the data.
+        if (first.size > len) pending = first.copyOfRange(len, first.size)
         while (out.size() < len) {
-            val m = conn.bulkTransfer(epIn, readBuf, readBuf.size, timeoutMs)
-            if (m < 0) throw IOException("USB read failed during data phase")
-            out.write(readBuf, 0, minOf(m, len - out.size()))
+            val m = readSome(timeoutMs, op)
+            val take = minOf(m.size, len - out.size())
+            out.write(m, 0, take)
+            if (m.size > take) pending = m.copyOfRange(take, m.size)
         }
         val all = out.toByteArray()
         return Container(type, code, all.copyOfRange(HEADER, len))

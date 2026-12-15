@@ -156,12 +156,13 @@ class MainActivity : Activity() {
 
     private fun connect(device: UsbDevice) {
         if (camera != null) return
-        setStatus("Connecting…")
+        val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { "?" }
+        setStatus("Connecting… (Tether $version)")
         worker.execute {
             try {
                 val ptp = PtpUsb.open(usb, device)
                 val cam = Camera(ptp)
-                try { cam.connect() } catch (e: Exception) { ptp.close(); throw e }
+                try { cam.connect { setStatus(it) } } catch (e: Exception) { ptp.close(); throw e }
                 val found = try { cam.findControls() } catch (_: Exception) { emptyList() }
                 val hasLive = try { cam.startLiveView() } catch (_: Exception) { false }
                 camera = cam
