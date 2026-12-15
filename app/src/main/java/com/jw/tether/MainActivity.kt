@@ -65,13 +65,48 @@ class MainActivity : Activity() {
 
     // ---------- lifecycle ----------
 
+    private fun crashFile() = java.io.File(filesDir, "last_crash.txt")
+
+    /** Catch any uncaught exception, save its stack trace, so the next launch can show it. */
+    private fun installCrashCatcher() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            try {
+                val sw = java.io.StringWriter()
+                sw.append("Tether crash on ${Build.MANUFACTURER} ${Build.MODEL} Android ${Build.VERSION.RELEASE}\n")
+                sw.append("thread: ${t.name}\n")
+                e.printStackTrace(java.io.PrintWriter(sw))
+                crashFile().writeText(sw.toString())
+            } catch (_: Throwable) {}
+            prev?.uncaughtException(t, e)
+        }
+    }
+
+    /** If the previous run crashed, show the saved trace and keep it in the log for Copy. */
+    private fun showLastCrash() {
+        val f = crashFile()
+        if (!f.exists()) return
+        val text = try { f.readText() } catch (_: Exception) { return }
+        f.delete()
+        synchronized(logText) { logText.setLength(0); logText.append(text).append('\n') }
+        setStatus("Previous run crashed — tap Copy log")
+        ui.post {
+            placeholder.gravity = Gravity.TOP or Gravity.START
+            placeholder.textSize = 10f
+            placeholder.text = text
+            placeholder.visibility = View.VISIBLE
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashCatcher()
         usb = getSystemService(Context.USB_SERVICE) as UsbManager
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = BG
         window.navigationBarColor = BG
         setContentView(buildUi())
+        showLastCrash()
 
         val filter = IntentFilter().apply {
             addAction(ACTION_PERMISSION)
@@ -193,7 +228,7 @@ class MainActivity : Activity() {
                 val ptp = PtpUsb.open(usb, device)
                 ptp.log = { log(it) }
                 val cam = Camera(ptp)
-                try { cam.connect { setStatus(it) } } catch (e: Exception) { ptp.close(); throw e }
+                try { cam.connect { setStatus(it) } } catch (e: Throwable) { ptp.close(); throw e }
                 val found = try { cam.findControls() } catch (_: Exception) { emptyList() }
                 val hasLive = try { cam.startLiveView() } catch (_: Exception) { false }
                 camera = cam
@@ -206,8 +241,9 @@ class MainActivity : Activity() {
                     if (!hasLive) placeholder.text = "Live view not available.\nShutter and settings still work."
                     if (hasLive) startLiveLoop()
                 }
-            } catch (e: Exception) {
-                log("FAILED: ${e.message}")
+            } catch (e: Throwable) {
+                val sw = java.io.StringWriter(); e.printStackTrace(java.io.PrintWriter(sw))
+                log("FAILED: ${e.message}\n$sw")
                 val all = synchronized(logText) { logText.toString() }
                 ui.post {
                     setStatus("Could not connect: ${e.message}")
