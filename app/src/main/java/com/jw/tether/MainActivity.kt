@@ -628,8 +628,18 @@ class MainActivity : Activity() {
 
     private fun openPicker(c: Control) {
         if (pickerKind == c.kind) { closePicker(); return }
+        // Aperture and shutter are controlled by the lens ring and the top dial on the Q3; the
+        // camera won't let an app move them (A on each hands that axis to auto-exposure, nudged
+        // with EV). So F/S are live read-outs only; ISO and EV are the remote-settable controls.
+        if (c.kind == Kind.APERTURE || c.kind == Kind.SHUTTER) {
+            setStatus(
+                if (c.kind == Kind.APERTURE) "Aperture is set with the lens ring (A = auto exposure)"
+                else "Shutter is set with the top dial (A = auto exposure)"
+            )
+            return
+        }
         if (!c.desc.writable) {
-            setStatus("${boxLabel(c.kind)} is set on the camera — turn its dial/ring to A to change it here")
+            setStatus("${boxLabel(c.kind)} is set on the camera")
             return
         }
         // The Q3 only accepts full-stop ISO over USB (it rejects 1/3-stop values like 125/160),
