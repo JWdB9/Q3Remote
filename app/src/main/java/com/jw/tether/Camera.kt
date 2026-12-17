@@ -42,10 +42,10 @@ object Ptp {
 
     // Leica properties (observed on the Q3 over USB)
     const val DPC_LEICA_ISO = 0xD0EC
-    const val DPC_LEICA_SHUTTER = 0xD03C         // APEX Tv ×256: t = 2^(-v/256) s
-    const val DPC_LEICA_APERTURE = 0xD03B        // APEX Av ×256: f = 2^(v/512)
-    const val DPC_LEICA_SHUTTER_METER = 0xD60E   // read-only metered shutter (when dial on A)
-    const val DPC_LEICA_APERTURE_METER = 0xD60C  // read-only metered aperture (when ring on A)
+    const val DPC_LEICA_SHUTTER = 0xD03B         // APEX Tv ×256: t = 2^(-v/256) s
+    const val DPC_LEICA_APERTURE = 0xD03C        // APEX Av ×256: f = 2^(v/512)  (D03C=392 -> f/1.7)
+    const val DPC_LEICA_SHUTTER_METER = 0xD60C   // read-only metered shutter (when dial on A)
+    const val DPC_LEICA_APERTURE_METER = 0xD60E  // read-only metered aperture (when ring on A)
 
     /** When the ring/dial is on A, the camera reports this sentinel instead of a real APEX value. */
     fun isApexAuto(v: Long) = v <= -32768L || v >= 0x40000000L
@@ -194,23 +194,18 @@ class Camera(private val ptp: PtpUsb) {
         for ((i, t) in tries.withIndex()) {
             val (name, prep) = t
             progress("Connecting: try ${i + 1}/${tries.size} ($name)…")
-            ptp.log("try ${i + 1}: $name")
-            try { prep() } catch (e: Exception) { ptp.log("  step failed: ${e.message}") }
-            try { ptp.log("  " + ptp.state()) } catch (_: Exception) {}
+            try { prep() } catch (_: Exception) {}
             try {
                 readDeviceInfo(timeoutMs = 3000)
-                ptp.log("  GetDeviceInfo OK: $model")
                 ok = true
             } catch (e: PtpException) {
-                ptp.log("  camera answered: ${e.message}")
                 ok = true                          // it answered: go on, like the desktop app
             } catch (e: Exception) {
                 last = e.message ?: e.toString()
-                ptp.log("  $last")
             }
             if (ok) break
         }
-        if (!ok) throw UsbIoException("$last. Tried ${tries.size} ways; tap Copy log and send it.")
+        if (!ok) throw UsbIoException("$last. Check the cable and the camera's USB mode (PTP / PC).")
 
         var r = ptp.transact(Ptp.OC_OPEN_SESSION, intArrayOf(1))
         if (r.code == Ptp.RC_SESSION_ALREADY_OPEN) {
@@ -226,9 +221,8 @@ class Camera(private val ptp: PtpUsb) {
             val until = SystemClock.elapsedRealtime() + 5000
             while (true) {
                 val le = ptp.transact(Ptp.OC_LEICA_LE_OPEN_SESSION, intArrayOf(0))
-                if (le.ok) { ptp.log("Leica LE session: open (0x%04X)".format(le.code)); readDeviceInfo(); break }
+                if (le.ok) { readDeviceInfo(); break }
                 if (le.code != Ptp.RC_DEVICE_BUSY || SystemClock.elapsedRealtime() > until) {
-                    ptp.log("Leica LE session: refused (0x%04X)".format(le.code))
                     progress("Leica session refused (0x%04X), continuing without it".format(le.code))
                     break
                 }
@@ -315,24 +309,6 @@ class Camera(private val ptp: PtpUsb) {
         var v = min
         while (v <= max && out.size < MAX_VALUES) { out.add(v); v += stride }
         return out
-    }
-
-    /** Diagnostic: the camera's property codes and each one's type/range/current/values. */
-    fun dumpProps(): String {
-        val sb = StringBuilder("ops (${ops.size}): " + ops.sorted().joinToString(" ") { "%04X".format(it) } + "\n")
-        sb.append("props (${props.size}): " + props.sorted().joinToString(" ") { "%04X".format(it) } + "\n")
-        for (code in props.sorted()) {
-            try {
-                val d = getDesc(code)
-                sb.append("  %04X type=%d w=%b cur=%d n=%d".format(code, d.type, d.writable, d.current, d.values.size))
-                if (d.values.isNotEmpty())
-                    sb.append(" [" + d.values.take(8).joinToString(",") + if (d.values.size > 8) ",…" else "" + "]")
-                sb.append("\n")
-            } catch (e: Exception) {
-                sb.append("  %04X desc failed: %s\n".format(code, e.message))
-            }
-        }
-        return sb.toString()
     }
 
     /** The exposure controls this camera exposes as writable, in display order. */

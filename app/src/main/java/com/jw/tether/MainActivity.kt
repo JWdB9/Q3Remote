@@ -1,10 +1,7 @@
 package com.jw.tether
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.app.PendingIntent
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -59,7 +56,6 @@ class MainActivity : Activity() {
 
     private lateinit var status: TextView
     private lateinit var connectBtn: TextView
-    private val logText = StringBuilder()
     private lateinit var preview: ImageView
     private lateinit var placeholder: TextView
     private lateinit var controlRow: LinearLayout
@@ -95,49 +91,14 @@ class MainActivity : Activity() {
 
     // ---------- lifecycle ----------
 
-    private fun crashFile() = java.io.File(filesDir, "last_crash.txt")
-
-    /** Catch any uncaught exception, save its stack trace, so the next launch can show it. */
-    private fun installCrashCatcher() {
-        val prev = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { t, e ->
-            try {
-                val sw = java.io.StringWriter()
-                sw.append("Tether crash on ${Build.MANUFACTURER} ${Build.MODEL} Android ${Build.VERSION.RELEASE}\n")
-                sw.append("thread: ${t.name}\n")
-                e.printStackTrace(java.io.PrintWriter(sw))
-                crashFile().writeText(sw.toString())
-            } catch (_: Throwable) {}
-            prev?.uncaughtException(t, e)
-        }
-    }
-
-    /** If the previous run crashed, show the saved trace and keep it in the log for Copy. */
-    private fun showLastCrash() {
-        val f = crashFile()
-        if (!f.exists()) return
-        val text = try { f.readText() } catch (_: Exception) { return }
-        f.delete()
-        synchronized(logText) { logText.setLength(0); logText.append(text).append('\n') }
-        setStatus("Previous run crashed — tap Copy log")
-        ui.post {
-            placeholder.gravity = Gravity.TOP or Gravity.START
-            placeholder.textSize = 10f
-            placeholder.text = text
-            placeholder.visibility = View.VISIBLE
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        installCrashCatcher()
         usb = getSystemService(Context.USB_SERVICE) as UsbManager
         logoFont = try { Typeface.createFromAsset(assets, "LG1050_JW.ttf") } catch (_: Exception) { null }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = BG
         window.navigationBarColor = BG
         setContentView(buildUi())
-        showLastCrash()
 
         val filter = IntentFilter().apply {
             addAction(ACTION_PERMISSION)
@@ -211,31 +172,9 @@ class MainActivity : Activity() {
         val d = findCamera()
         if (d == null) {
             setStatus("No camera found. Connect it with a USB-C cable and switch it on.")
-            logUsbDevices()
             return
         }
         requestAndConnect(d)
-    }
-
-    /** List every USB device the phone currently sees, into the log (for "No camera found"). */
-    private fun logUsbDevices() {
-        synchronized(logText) { logText.setLength(0) }
-        val v = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { "?" }
-        log("Tether $v · ${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
-        val all = usb.deviceList.values
-        log("USB devices seen: ${all.size}")
-        for (d in all) {
-            log(try { PtpUsb.describe(d) } catch (e: Exception) { "  describe failed: ${e.message}" })
-            log("  name=${d.deviceName} perm=${usb.hasPermission(d)}")
-        }
-        if (all.isEmpty()) log("The phone sees no USB device at all. The camera is not on the USB bus right now.")
-        val all2 = synchronized(logText) { logText.toString() }
-        ui.post {
-            placeholder.gravity = Gravity.TOP or Gravity.START
-            placeholder.textSize = 10f
-            placeholder.text = all2
-            placeholder.visibility = View.VISIBLE
-        }
     }
 
     private fun requestAndConnect(device: UsbDevice) {
@@ -249,18 +188,12 @@ class MainActivity : Activity() {
 
     private fun connect(device: UsbDevice) {
         if (camera != null) return
-        val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { "?" }
-        setStatus("Connecting… (Tether $version)")
-        synchronized(logText) { logText.setLength(0) }
-        log("Tether $version · ${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
-        log(try { PtpUsb.describe(device) } catch (e: Exception) { "describe failed: ${e.message}" })
+        setStatus("Connecting…")
         worker.execute {
             try {
                 val ptp = PtpUsb.open(usb, device)
-                ptp.log = { log(it) }
                 val cam = Camera(ptp)
                 try { cam.connect { setStatus(it) } } catch (e: Throwable) { ptp.close(); throw e }
-                try { log(cam.dumpProps()) } catch (e: Exception) { log("dumpProps failed: ${e.message}") }
                 val found = try { cam.findControls() } catch (_: Exception) { emptyList() }
                 val hasLive = try { cam.startLiveView() } catch (_: Exception) { false }
                 camera = cam
@@ -276,14 +209,11 @@ class MainActivity : Activity() {
                     if (hasLive) startLiveLoop()
                 }
             } catch (e: Throwable) {
-                val sw = java.io.StringWriter(); e.printStackTrace(java.io.PrintWriter(sw))
-                log("FAILED: ${e.message}\n$sw")
-                val all = synchronized(logText) { logText.toString() }
                 ui.post {
                     setStatus("Could not connect: ${e.message}")
-                    placeholder.gravity = Gravity.TOP or Gravity.START
-                    placeholder.textSize = 10f
-                    placeholder.text = all
+                    placeholder.gravity = Gravity.CENTER
+                    placeholder.textSize = 14f
+                    placeholder.text = "Could not connect.\nCheck the cable and that the camera is on."
                     placeholder.visibility = View.VISIBLE
                 }
             }
@@ -358,8 +288,8 @@ class MainActivity : Activity() {
         shutter.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         shutter.alpha = 0.5f
         worker.execute {
-            val msg = try { cam.capture(); log("Shutter: OK"); null }
-                catch (e: Throwable) { log("Shutter FAILED: ${e.message}"); "Shutter failed: ${e.message}" }
+            val msg = try { cam.capture(); null }
+                catch (e: Throwable) { "Shutter failed: ${e.message}" }
             ui.post {
                 busy = false
                 shutter.alpha = 1f
@@ -377,7 +307,7 @@ class MainActivity : Activity() {
         val cam = camera ?: return
         closePicker()
         worker.execute {
-            val ok = try { cam.set(c, value) } catch (e: Exception) { log("set ${boxLabel(c.kind)} FAILED: ${e.message}"); false }
+            val ok = try { cam.set(c, value) } catch (_: Exception) { false }
             ui.post {
                 updateValues()
                 if (!ok) setStatus("Camera didn't accept that ${boxLabel(c.kind)} value")
@@ -398,26 +328,6 @@ class MainActivity : Activity() {
             status.visibility = View.VISIBLE
             ui.postDelayed(hideStatus, 4000)
         }
-    }
-
-    private fun log(s: String) { synchronized(logText) { logText.append(s).append('\n') } }
-
-    private fun copyLog() {
-        val all = synchronized(logText) { logText.toString() }
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("Q3 log", all.ifEmpty { "(log is empty)" }))
-        Toast.makeText(this, "Log copied", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun showMenu() {
-        AlertDialog.Builder(this)
-            .setItems(arrayOf("Copy log", if (camera == null) "Connect" else "Disconnect")) { _, i ->
-                when (i) {
-                    0 -> copyLog()
-                    1 -> onConnectClicked()
-                }
-            }
-            .show()
     }
 
     private fun buildUi(): View {
@@ -527,19 +437,12 @@ class MainActivity : Activity() {
             background = GradientDrawable().apply { cornerRadius = dp(6).toFloat(); setStroke(dp(1), BORDER) }
             clipToOutline = true
         }
-        val menu = TextView(this).apply {
-            text = "☰"
-            setTextColor(TEXT)
-            textSize = 22f
-            gravity = Gravity.CENTER
-            setOnClickListener { showMenu() }
-        }
         val bottom = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         bottom.addView(thumb, LinearLayout.LayoutParams(dp(46), dp(46)))
         bottom.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
         bottom.addView(ring, LinearLayout.LayoutParams(dp(72), dp(72)))
         bottom.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        bottom.addView(menu, LinearLayout.LayoutParams(dp(46), dp(46)))
+        bottom.addView(View(this), LinearLayout.LayoutParams(dp(46), dp(46)))  // keeps the shutter centered
         root.addView(bottom, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
 
         // mode tabs (PHOTO active; SELF TIMER is a placeholder for now)
@@ -628,16 +531,6 @@ class MainActivity : Activity() {
 
     private fun openPicker(c: Control) {
         if (pickerKind == c.kind) { closePicker(); return }
-        // Aperture and shutter are controlled by the lens ring and the top dial on the Q3; the
-        // camera won't let an app move them (A on each hands that axis to auto-exposure, nudged
-        // with EV). So F/S are live read-outs only; ISO and EV are the remote-settable controls.
-        if (c.kind == Kind.APERTURE || c.kind == Kind.SHUTTER) {
-            setStatus(
-                if (c.kind == Kind.APERTURE) "Aperture is set with the lens ring (A = auto exposure)"
-                else "Shutter is set with the top dial (A = auto exposure)"
-            )
-            return
-        }
         if (!c.desc.writable) {
             setStatus("${boxLabel(c.kind)} is set on the camera")
             return
