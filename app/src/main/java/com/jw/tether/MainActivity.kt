@@ -26,7 +26,6 @@ import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.Toast
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
@@ -34,6 +33,7 @@ class MainActivity : Activity() {
     companion object {
         private const val ACTION_PERMISSION = "com.jw.tether.USB_PERMISSION"
         private const val LEICA_VENDOR = 0x1A98
+        private const val SELF_TIMER_SECS = 10
 
         private const val BG = 0xFF000000.toInt()
         private const val PANEL = 0xFF1A1A1A.toInt()
@@ -62,7 +62,9 @@ class MainActivity : Activity() {
     private lateinit var shutter: View
     private lateinit var picker: HorizontalScrollView
     private lateinit var pickerRow: LinearLayout
-    private lateinit var thumb: ImageView
+    private lateinit var tabPhoto: TextView
+    private lateinit var tabTimer: TextView
+    private var selfTimer = false
     private var logoFont: Typeface? = null
     private val boxes = HashMap<Kind, TextView>()
     private val valueViews = HashMap<Kind, TextView>()
@@ -232,7 +234,6 @@ class MainActivity : Activity() {
             closePicker()
             buildControls()
             preview.setImageDrawable(null)
-            thumb.setImageDrawable(null)
             placeholder.gravity = Gravity.CENTER
             placeholder.textSize = 14f
             placeholder.text = "Connect the camera with a USB-C cable"
@@ -286,6 +287,19 @@ class MainActivity : Activity() {
         busy = true
         closePicker()
         shutter.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        if (selfTimer) countdown(SELF_TIMER_SECS) { capture(cam) } else capture(cam)
+    }
+
+    /** Self-timer: count down in the status overlay, then fire. */
+    private fun countdown(n: Int, then: () -> Unit) {
+        if (camera == null) { busy = false; setStatus(""); return }
+        if (n <= 0) { setStatus(""); then(); return }
+        setStatus("$n")
+        shutter.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        ui.postDelayed({ countdown(n - 1, then) }, 1000)
+    }
+
+    private fun capture(cam: Camera) {
         shutter.alpha = 0.5f
         worker.execute {
             val msg = try { cam.capture(); null }
@@ -294,10 +308,7 @@ class MainActivity : Activity() {
                 busy = false
                 shutter.alpha = 1f
                 if (msg != null) setStatus(msg)
-                else {
-                    (preview.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.let { thumb.setImageBitmap(it) }
-                    preview.animate().alpha(0.2f).setDuration(60).withEndAction { preview.animate().alpha(1f).setDuration(160) }
-                }
+                else preview.animate().alpha(0.2f).setDuration(60).withEndAction { preview.animate().alpha(1f).setDuration(160) }
             }
         }
     }
@@ -421,7 +432,7 @@ class MainActivity : Activity() {
         }
         root.addView(controlRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
 
-        // bottom bar: thumbnail · shutter · menu
+        // bottom bar: the shutter release
         shutter = View(this).apply {
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(TEXT) }
             setOnClickListener { shoot() }
@@ -432,35 +443,41 @@ class MainActivity : Activity() {
             setPadding(dp(5), dp(5), dp(5), dp(5))
             addView(shutter, FrameLayout.LayoutParams(-1, -1))
         }
-        thumb = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            background = GradientDrawable().apply { cornerRadius = dp(6).toFloat(); setStroke(dp(1), BORDER) }
-            clipToOutline = true
-        }
-        val bottom = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        bottom.addView(thumb, LinearLayout.LayoutParams(dp(46), dp(46)))
-        bottom.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        val bottom = LinearLayout(this).apply { gravity = Gravity.CENTER }
         bottom.addView(ring, LinearLayout.LayoutParams(dp(72), dp(72)))
-        bottom.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        bottom.addView(View(this), LinearLayout.LayoutParams(dp(46), dp(46)))  // keeps the shutter centered
         root.addView(bottom, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
 
-        // mode tabs (PHOTO active; SELF TIMER is a placeholder for now)
+        // mode tabs: PHOTO (immediate) and SELF TIMER (10 s countdown, then fire)
         val tabs = LinearLayout(this).apply { gravity = Gravity.CENTER }
-        for ((label, active) in listOf("SELF TIMER" to false, "PHOTO" to true)) {
-            tabs.addView(TextView(this).apply {
-                text = label
-                setTextColor(if (active) TEXT else DIM)
-                textSize = 13f
-                if (active) typeface = Typeface.DEFAULT_BOLD
-                setPadding(dp(14), dp(10), dp(14), dp(4))
-                if (!active) setOnClickListener { Toast.makeText(this@MainActivity, "$label not available yet", Toast.LENGTH_SHORT).show() }
-            })
+        tabTimer = TextView(this).apply {
+            text = "SELF TIMER"
+            textSize = 13f
+            setPadding(dp(14), dp(10), dp(14), dp(4))
+            setOnClickListener { setMode(true) }
         }
+        tabPhoto = TextView(this).apply {
+            text = "PHOTO"
+            textSize = 13f
+            setPadding(dp(14), dp(10), dp(14), dp(4))
+            setOnClickListener { setMode(false) }
+        }
+        tabs.addView(tabTimer)
+        tabs.addView(tabPhoto)
         root.addView(tabs, LinearLayout.LayoutParams(-1, -2))
+        setMode(false)
 
         buildControls()
         return root
+    }
+
+    /** Switch between immediate PHOTO and the self-timer, and highlight the active tab. */
+    private fun setMode(timer: Boolean) {
+        selfTimer = timer
+        tabTimer.setTextColor(if (timer) RED else DIM)
+        tabTimer.typeface = if (timer) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        tabPhoto.setTextColor(if (!timer) TEXT else DIM)
+        tabPhoto.typeface = if (!timer) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        if (timer) setStatus("Self-timer on — ${SELF_TIMER_SECS}s")
     }
 
     private fun boxBackground(active: Boolean) = GradientDrawable().apply {
