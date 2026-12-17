@@ -533,8 +533,7 @@ class MainActivity : Activity() {
                 else -> c.desc.writable
             }
             box.text = if (auto) "A ${boxValue(c)}" else boxValue(c)
-            // The F-stop value always shows in red; the others go red only when the camera is auto.
-            box.setTextColor(if (auto || c.kind == Kind.APERTURE) RED else TEXT)
+            box.setTextColor(if (auto) RED else TEXT)
         }
     }
 

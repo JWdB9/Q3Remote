@@ -36,6 +36,7 @@ object Ptp {
     // Standard properties
     const val DPC_FNUMBER = 0x5007
     const val DPC_EXPOSURE_TIME = 0x500D
+    const val DPC_EXPOSURE_PROGRAM = 0x500E   // 1=Manual 2=Program 3=Aperture-pri 4=Shutter-pri
     const val DPC_EXPOSURE_INDEX = 0x500F
     const val DPC_EXPOSURE_BIAS = 0x5010
     const val DPC_ENABLED_STREAMS = 0x5021
@@ -270,13 +271,17 @@ class Camera(private val ptp: PtpUsb) {
             else -> emptyList()
         }
 
-        // Leica aperture/shutter: APEX scale. Use a clean 1/3-stop ladder instead of the camera's
-        // raw range (its minimum is a sentinel). When the ring/dial is on A the current is also a
-        // sentinel, with the live value in a read-only twin property.
+        // Leica aperture/shutter: APEX scale with a clean 1/3-stop ladder. Whether the axis is on
+        // "A" (show red) comes from the camera's exposure mode, which the ring/dial A positions set:
+        // Program = both auto, Aperture-priority = shutter auto, Shutter-priority = aperture auto.
         if (code == Ptp.DPC_LEICA_APERTURE || code == Ptp.DPC_LEICA_SHUTTER) {
-            var auto = false
+            val mode = try { exposureMode() } catch (_: Exception) { -1 }
+            val auto = when (code) {
+                Ptp.DPC_LEICA_APERTURE -> mode == 2 || mode == 4
+                else -> mode == 2 || mode == 3
+            } || Ptp.isApexAuto(current)
+            // A sentinel current means the camera isn't reporting a real value; use the live meter.
             if (Ptp.isApexAuto(current)) {
-                auto = true
                 val meter = if (code == Ptp.DPC_LEICA_APERTURE) Ptp.DPC_LEICA_APERTURE_METER
                             else Ptp.DPC_LEICA_SHUTTER_METER
                 current = try { readValue(meter) } catch (_: Exception) { current }
@@ -284,6 +289,12 @@ class Camera(private val ptp: PtpUsb) {
             return PropDesc(pc, type, writable, current, apexLadder(code), auto)
         }
         return PropDesc(pc, type, writable, current, values)
+    }
+
+    /** The camera's exposure mode (0x500E, a UINT16): 1=M, 2=Program, 3=Aperture-pri, 4=Shutter-pri. */
+    private fun exposureMode(): Int {
+        val d = ptp.call(Ptp.OC_GET_DEVICE_PROP_VALUE, intArrayOf(Ptp.DPC_EXPOSURE_PROGRAM)).data ?: return -1
+        return ByteBuffer.wrap(d).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF
     }
 
     /** APEX 1/3-stop ladders: aperture from the lens f-stops, shutter ~64 s … 1/16000 s. */
