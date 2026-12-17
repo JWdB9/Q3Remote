@@ -18,7 +18,13 @@ jobs:
           gradle-version: '8.14.3'
       - name: Build debug APK
         run: gradle :app:assembleDebug --stacktrace
+      - name: Rename APK to Q3-<version>.apk
+        id: rename
+        run: |
+          VER=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
+          cp app/build/outputs/apk/debug/app-debug.apk "Q3-$VER.apk"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
-          name: Tether-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: Q3-${{ steps.rename.outputs.ver }}
+          path: Q3-*.apk
